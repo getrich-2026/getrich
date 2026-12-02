@@ -269,8 +269,7 @@ def apply_replay_bundle(
     verify_frozen_replay_files(artifact, replay_meta)
 
     delist_path = artifact / replay_meta["delisting"]["file"]
-    delist_audit_path = artifact / "replay" / "delisting_audit.json"
-    delist_result = import_admitted_delistings(conn, delist_path, audit_path=delist_audit_path)
+    delist_result = import_admitted_delistings(conn, delist_path)
     delist_sha = str(replay_meta["delisting"]["sha256"])
     if delist_result["raw_sha256"] != delist_sha:
         raise ValueError("Delisting observation SHA-256 mismatch during apply")

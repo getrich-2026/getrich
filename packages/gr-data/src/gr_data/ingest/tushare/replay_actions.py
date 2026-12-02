@@ -18,6 +18,7 @@ from psycopg import sql
 
 from gr_data.common.dates import int_to_date, to_int_date
 from gr_data.common.ownership import OwnershipManager
+from gr_data.common.replay_evidence import REPLAY_LOCK
 from gr_data.ingest.tushare.stock_scope import B_SHARE_EXCEPTIONS, B_SHARE_PATTERN
 
 
@@ -96,7 +97,7 @@ def _coverage_receipt(
     proof = json.loads(path.with_suffix(".coverage.json").read_bytes())
     observed = datetime.fromisoformat(proof["observed_at"])
     if (
-        proof["version"] != 1
+        proof["version"] not in ({1, 2} if dataset == "stock_basic" else {1})
         or proof["source"] != "tushare"
         or proof["dataset"] != dataset
         or proof["scope"] != scope
@@ -131,6 +132,10 @@ def read_delisting_coverage(path: Path, frame: pl.DataFrame, digest: str) -> dat
     proof, observed = _coverage_receipt(path, frame, digest, "stock_basic", "all_delisted")
     if (
         proof["list_status"] != "D"
+        or (
+            (proof["version"] == 2 or "query_params" in proof)
+            and proof.get("query_params") != {"list_status": "D", "limit": 100}
+        )
         or frame.is_empty()
         or set(frame["list_status"]) != {"D"}
         or frame["ts_code"].null_count()
@@ -176,7 +181,7 @@ def import_actions(
     else:
         schema, table = "market", "stock_delisting"
         keys = ("instrument_id", "delist_date")
-        data = ()
+        data = ("source_symbol",)
     cols = (*keys, *data, "source", "raw_sha256")
     stmt = sql.SQL("INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) DO NOTHING").format(
         sql.Identifier(schema, table),
@@ -185,6 +190,7 @@ def import_actions(
         sql.SQL(",").join(map(sql.Identifier, (*keys, "raw_sha256"))),
     )
     with conn.transaction(), conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (REPLAY_LOCK,))
         cur.execute("LOCK TABLE ops.table_ownership IN SHARE ROW EXCLUSIVE MODE")
         ownership = OwnershipManager(conn)
         targets = [f"{schema}.{table}"]
@@ -217,56 +223,67 @@ def import_actions(
                 WHERE finance.dividend_coverage.observed_at < EXCLUDED.observed_at""",
                 (ids[symbol], through, observed, digest),
             )
+        if dataset == "stock_basic":
+            rows = [(code, day, code) for code, day in rows]
         cur.executemany(stmt, [(ids[r[0]], *r[1:], "tushare", digest) for r in rows])
     return len(rows)
 
 
-def import_admitted_delistings(
+def import_admitted_delistings(conn: psycopg.Connection, path: Path) -> dict[str, Any]:
+    return _delisting_bundle(conn, path, recover=False)
+
+
+def rebuild_delisting_audit(conn: psycopg.Connection, path: Path) -> dict[str, Any]:
+    return _delisting_bundle(conn, path, recover=True)["audit_payload"]
+
+
+def _delisting_bundle(
     conn: psycopg.Connection,
     path: Path,
     *,
-    audit_path: Path | None = None,
+    recover: bool,
 ) -> dict[str, Any]:
-    """核验完整退市全集并仅将已映射沪深 A 股退市记录写入 ``market.stock_delisting``。
-
-    保留原件整份 SHA-256 与分页完整性证明；按 ``meta.symbol_map`` + ``meta.instruments``
-    与 B 股排除规则分流范围外与未映射项并留证。若可写行数为 0 则拒绝开放回放。
-    """
+    """固定退市原件代码与准入标的绑定。"""
     content = path.read_bytes()
     frame = pl.read_parquet(BytesIO(content))
     digest = sha256(content).hexdigest()
     observed = read_delisting_coverage(path, frame, digest)
     rows = normalize_actions(frame, "stock_basic")
+    mismatch = "Persisted delisting observation differs from the admitted set"
 
-    admitted_rows: list[tuple[int, date]] = []
+    admitted_rows: list[tuple[int, date, str]] = []
     delisted_by_id: dict[int, str] = {}
     out_of_scope: list[dict[str, str]] = []
-    unmapped: list[dict[str, str]] = []
+    admitted_codes: set[str] = set()
 
     with conn.transaction(), conn.cursor() as cur:
-        cur.execute("LOCK TABLE ops.table_ownership IN SHARE ROW EXCLUSIVE MODE")
-        ownership = OwnershipManager(conn)
-        target = "market.stock_delisting"
-        if ownership.owner(target) is None:
-            ownership.claim(target, "tushare")
-        else:
-            ownership.check(target, "tushare")
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (REPLAY_LOCK,))
+        if not recover:
+            cur.execute("LOCK TABLE ops.table_ownership IN SHARE ROW EXCLUSIVE MODE")
+            ownership = OwnershipManager(conn)
+            target = "market.stock_delisting"
+            if ownership.owner(target) is None:
+                ownership.claim(target, "tushare")
+            else:
+                ownership.check(target, "tushare")
 
         source_symbols = sorted({r[0] for r in rows})
-        cur.execute(
-            """
-            SELECT s.source_symbol, i.instrument_id, i.asset, i.exchange, i.delist_date
+        mapping_sql = """
+            SELECT s.source_symbol, i.instrument_id, i.delist_date
             FROM meta.symbol_map s
             JOIN meta.instruments i ON i.instrument_id = s.instrument_id
             WHERE s.source = 'tushare' AND s.source_symbol = ANY(%s)
-            """,
-            (source_symbols,),
-        )
-        mapped: dict[str, list[tuple[int, str, str, date | None]]] = {}
-        for src_sym, iid, asset, exchange, meta_delist in cur.fetchall():
-            mapped.setdefault(str(src_sym), []).append(
-                (int(iid), str(asset), str(exchange), meta_delist)
-            )
+              AND i.asset='stock' AND i.exchange IN ('XSHG','XSHE')
+            """
+        if recover:
+            mapping_sql = """
+                SELECT source_symbol, instrument_id, delist_date
+                FROM market.stock_delisting WHERE raw_sha256=%s AND source='tushare'
+            """
+        cur.execute(mapping_sql, (digest if recover else source_symbols,))
+        mapped: dict[str, list[tuple[int, date | None]]] = {}
+        for src_sym, iid, meta_delist in cur.fetchall():
+            mapped.setdefault(src_sym, []).append((iid, meta_delist))
 
         for src_sym, delist_dt in rows:
             if _is_b_share_code(src_sym):
@@ -285,75 +302,75 @@ def import_admitted_delistings(
                 continue
             matches = mapped.get(src_sym) or []
             if not matches:
-                unmapped.append(
-                    {"symbol": src_sym, "delist_date": str(delist_dt), "reason": "unmapped_symbol"}
-                )
-                continue
+                if recover:
+                    raise ValueError(mismatch)
+                raise ValueError(f"Unmapped in-scope Tushare delisting: {src_sym}")
             if len(matches) > 1:
                 raise ValueError(f"Ambiguous Tushare symbol mapping for delisting: {src_sym}")
-            iid, asset, exchange, meta_delist = matches[0]
-            if asset != "stock" or exchange not in {"XSHG", "XSHE"}:
-                out_of_scope.append(
-                    {
-                        "symbol": src_sym,
-                        "delist_date": str(delist_dt),
-                        "reason": f"non_cn_a_stock:{asset}:{exchange}",
-                    }
-                )
-                continue
+            iid, meta_delist = matches[0]
             if meta_delist is not None and meta_delist != delist_dt:
                 raise ValueError(
                     f"Conflicting delisting date for {src_sym}: meta={meta_delist}, raw={delist_dt}"
                 )
-            if iid in delisted_by_id and delisted_by_id[iid] != str(delist_dt):
-                raise ValueError(f"Conflicting delisting dates mapped to instrument_id={iid}")
+            if iid in delisted_by_id or src_sym in admitted_codes:
+                raise ValueError(f"Delisting admission requires a one-to-one mapping: {src_sym}")
+            admitted_codes.add(src_sym)
             delisted_by_id[iid] = str(delist_dt)
-            admitted_rows.append((iid, delist_dt))
+            admitted_rows.append((iid, delist_dt, src_sym))
 
         if not admitted_rows:
             raise ValueError(
                 "No admitted CN-A delisted stocks can be written from delisting observation"
             )
 
-        cur.executemany(
-            """
-            INSERT INTO market.stock_delisting (instrument_id, delist_date, source, raw_sha256)
-            VALUES (%s, %s, 'tushare', %s)
-            ON CONFLICT (instrument_id, delist_date, raw_sha256) DO NOTHING
-            """,
-            [(iid, delist_dt, digest) for iid, delist_dt in admitted_rows],
-        )
-        cur.execute(
-            "SELECT count(*) FROM market.stock_delisting WHERE raw_sha256 = %s",
-            (digest,),
-        )
-        verified_row = cur.fetchone()
-        verified_count = int(verified_row[0]) if verified_row else 0
-        if verified_count < 1:
-            raise ValueError("Failed to verify persisted delisting row for observation SHA-256")
+        if (
+            not recover
+            and conn.execute(
+                "SELECT 1 FROM diag.replay_universe_manifest WHERE delisting_raw_sha256=%s LIMIT 1",
+                (digest,),
+            ).fetchone()
+            is None
+        ):
+            cur.executemany(
+                """INSERT INTO market.stock_delisting
+                   (instrument_id,delist_date,source_symbol,source,raw_sha256)
+                   VALUES (%s,%s,%s,'tushare',%s)
+                   ON CONFLICT (instrument_id,delist_date,raw_sha256) DO UPDATE
+                   SET source_symbol=EXCLUDED.source_symbol
+                   WHERE market.stock_delisting.source_symbol IS NULL""",
+                [(*row, digest) for row in admitted_rows],
+            )
+        if _stored_delistings(conn, digest) != set(admitted_rows):
+            raise ValueError(mismatch)
 
     summary: dict[str, Any] = {
         "raw_sha256": digest,
         "observed_at": observed.isoformat(),
         "total_rows": len(rows),
         "admitted_count": len(delisted_by_id),
-        "verified_db_rows": verified_count,
+        "verified_db_rows": len(admitted_rows),
         "out_of_scope_count": len(out_of_scope),
-        "unmapped_count": len(unmapped),
+        "unmapped_count": 0,
         "delisted_by_id": {str(k): v for k, v in sorted(delisted_by_id.items())},
     }
-    if audit_path is not None:
-        audit_payload = {
-            **{k: v for k, v in summary.items() if k != "delisted_by_id"},
-            "out_of_scope": out_of_scope,
-            "unmapped": unmapped,
-        }
-        audit_path.parent.mkdir(parents=True, exist_ok=True)
-        audit_path.write_text(
-            json.dumps(audit_payload, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-    return summary
+    return {**summary, "audit_payload": {**summary, "out_of_scope": out_of_scope, "unmapped": []}}
+
+
+def _stored_delistings(conn: psycopg.Connection, digest: str) -> set[tuple[int, date, str]]:
+    return set(
+        conn.execute(
+            """SELECT instrument_id,delist_date,source_symbol FROM market.stock_delisting
+           WHERE raw_sha256=%s AND source='tushare'""",
+            (digest,),
+        ).fetchall()
+    )
+
+
+def write_delisting_audit(path: Path, payload: dict[str, Any]) -> None:
+    """在调用方确认事务提交后原子发布审计。"""
+    from gr_data.diagnosis_daily.evidence import write_json
+
+    write_json(path, payload)
 
 
 def main() -> None:

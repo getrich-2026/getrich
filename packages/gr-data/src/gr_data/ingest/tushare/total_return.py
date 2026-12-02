@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
+from math import isfinite
 from pathlib import Path
 
 import polars as pl
 import psycopg
+from psycopg.pq import TransactionStatus
 
 from gr_data.common.benchmark import benchmark_version
 from gr_data.common.dates import int_to_date, to_int_date
 from gr_data.common.ownership import OwnershipManager
+from gr_data.common.replay_evidence import REPLAY_LOCK
 
 
 TOTAL_RETURN_SYMBOLS = frozenset({"H00300.CSI", "H00905.CSI", "H00852.CSI"})
@@ -65,23 +69,54 @@ def index_simple_returns(
     return codes[0], returns
 
 
-def import_total_return(
-    conn: psycopg.Connection, prices_path: Path, calendar_path: Path
-) -> tuple[str, str, int]:
-    """原子导入单个 DS08 快照，内容寻址版本可幂等重试，调用者管理提交。"""
-    symbol, returns = index_simple_returns(
-        pl.read_parquet(prices_path), pl.read_parquet(calendar_path)
-    )
-    version = benchmark_version(symbol, returns)
-    # 054/057 要求 _timescaledb_internal 下所有新建 chunk 自动挂载 diag_chunk_truncate；
-    # 独立导入跨年新建 chunk 前必须开启事件触发器，防止发布全局有效性检查永久失败。
-    conn.execute("SELECT set_config('timescaledb.enable_event_triggers', 'on', true)")
+def index_simple_returns_strict(
+    prices: pl.DataFrame, calendar: pl.DataFrame, *, start_date: date, end_date: date
+) -> tuple[str, dict[date, float]]:
+    """计算闭区间全部开市日收益，要求首日前收盘和尾日收益。"""
+    if start_date > end_date:
+        raise ValueError("Invalid benchmark return window")
+    symbol, returns = index_simple_returns(prices, calendar)
+    open_days = {
+        int_to_date(to_int_date(day)) for day in calendar.filter(pl.col("is_open") == 1)["cal_date"]
+    }
+    expected = {day for day in open_days if start_date <= day <= end_date}
+    window = {day: value for day, value in returns.items() if start_date <= day <= end_date}
+    if (
+        start_date not in expected
+        or end_date not in expected
+        or window.keys() != expected
+        or not all(isfinite(value) and value >= -1 for value in window.values())
+    ):
+        raise ValueError("Incomplete benchmark prices or SSE calendar in strict window")
+    return symbol, window
+
+
+def _write_total_returns(
+    conn: psycopg.Connection, snapshots: Mapping[str, dict[date, float]], *, strict: bool
+) -> list[tuple[str, str, int]]:
+    if not conn.autocommit and conn.info.transaction_status == TransactionStatus.IDLE:
+        conn.execute("SELECT 1")
+    with conn.transaction():
+        _lock_total_returns(conn)
+        return [_persist(conn, symbol, returns, strict) for symbol, returns in snapshots.items()]
+
+
+def _lock_total_returns(conn: psycopg.Connection) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (REPLAY_LOCK,))
+    conn.execute("SET LOCAL timescaledb.enable_event_triggers = 'on'")
     conn.execute("LOCK TABLE ops.table_ownership IN SHARE ROW EXCLUSIVE MODE")
     ownership = OwnershipManager(conn)
     if ownership.owner(TARGET) is None:
         ownership.claim(TARGET, "tushare")
     else:
         ownership.check(TARGET, "tushare")
+
+
+def _persist(
+    conn: psycopg.Connection, symbol: str, returns: dict[date, float], strict: bool
+) -> tuple[str, str, int]:
+    fingerprint = benchmark_version(symbol, returns)
+    version = fingerprint.removeprefix("tushare-tr-") if strict else fingerprint
     with conn.cursor() as cur:
         cur.execute(
             """SELECT i.instrument_id FROM meta.symbol_map s
@@ -90,13 +125,52 @@ def import_total_return(
                  AND i.asset = 'index' AND i.exchange = 'CSI' AND i.symbol = %s""",
             (symbol, symbol),
         )
-        row = cur.fetchone()
-        if row is None:
-            raise ValueError(f"Missing admitted Tushare index identity: {symbol}")
-        cur.executemany(
-            """INSERT INTO market.index_total_return_1d
-               (instrument_id,version,dt,simple_return,source) VALUES (%s,%s,%s,%s,'tushare')
-               ON CONFLICT (instrument_id,version,dt) DO NOTHING""",
-            [(row[0], version, day, value) for day, value in returns.items()],
-        )
+        rows = cur.fetchall()
+        if len(rows) != 1:
+            raise ValueError(f"Missing or nonunique Tushare CSI identity: {symbol}")
+        key = rows[0][0], version
+        if (
+            cur.execute(
+                """SELECT 1 FROM diag.benchmark_version_binding
+               WHERE instrument_id=%s AND version=%s LIMIT 1""",
+                key,
+            ).fetchone()
+            is None
+        ):
+            cur.executemany(
+                """INSERT INTO market.index_total_return_1d
+                   (instrument_id,version,dt,simple_return,source) VALUES (%s,%s,%s,%s,'tushare')
+                   ON CONFLICT (instrument_id,version,dt) DO NOTHING""",
+                [(*key, day, value) for day, value in returns.items()],
+            )
+        rows = cur.execute(
+            """SELECT dt,simple_return,source FROM market.index_total_return_1d
+               WHERE instrument_id=%s AND version=%s""",
+            key,
+        ).fetchall()
+        values = {day: value for day, value, source in rows if source == "tushare"}
+        if len(rows) != len(returns) or benchmark_version(symbol, values) != fingerprint:
+            raise ValueError(f"Stored total-return version mismatch: {symbol}")
     return symbol, version, len(returns)
+
+
+def import_total_return(
+    conn: psycopg.Connection, prices_path: Path, calendar_path: Path
+) -> tuple[str, str, int]:
+    """导入单个 DS08 快照并保留旧版本标识。"""
+    symbol, returns = index_simple_returns(
+        pl.read_parquet(prices_path), pl.read_parquet(calendar_path)
+    )
+    return _write_total_returns(conn, {symbol: returns}, strict=False)[0]
+
+
+def import_total_return_bundle(
+    conn: psycopg.Connection, directory: Path, *, day: date, expected_starts: Mapping[str, date]
+) -> list[tuple[str, str, int]]:
+    """同事务导入按独立窗口验收的完整三指数快照。"""
+    from gr_data.raw.tushare.total_return_capture import read_total_return_bundle
+
+    snapshots, end_date = read_total_return_bundle(directory, expected_starts=expected_starts)
+    if end_date != day:
+        raise ValueError("Strict benchmark bundle does not end on the target day")
+    return _write_total_returns(conn, snapshots, strict=True)

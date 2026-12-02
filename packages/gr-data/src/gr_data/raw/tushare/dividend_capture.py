@@ -117,7 +117,7 @@ def _capture(
         digest = sha256(temporary.read_bytes()).hexdigest()
         temporary.replace(path)
         proof = {
-            "version": 1,
+            "version": 2 if dataset == "stock_basic" else 1,
             "source": "tushare",
             "dataset": dataset,
             **scope,
@@ -126,6 +126,8 @@ def _capture(
             "observed_at": observed.isoformat(),
             "sha256": digest,
         }
+        if dataset == "stock_basic":
+            proof["query_params"] = {**params, "limit": 100}
         temporary.write_text(json.dumps(proof, sort_keys=True), encoding="utf-8")
         temporary.replace(receipt)
     finally:

@@ -203,6 +203,9 @@ def test_delisted_universe_is_complete_before_proving_absence(tmp_path, monkeypa
     frame = pl.read_parquet(path)
     digest = sha256(path.read_bytes()).hexdigest()
     assert read_delisting_coverage(path, frame, digest).utcoffset() is not None
+    proof = json.loads(path.with_suffix(".coverage.json").read_bytes())
+    assert proof["empty_page_offset"] == proof["rows"] == 1
+    assert proof["query_params"] == {"list_status": "D", "limit": 100}
     with pytest.raises(ValueError, match="Invalid full-history"):
         read_delisting_coverage(path, frame.clear(), digest)
 
@@ -210,11 +213,15 @@ def test_delisted_universe_is_complete_before_proving_absence(tmp_path, monkeypa
 def test_import_admitted_delistings_filters_scope_audits_and_rejects_empty(
     pg_conn, tmp_path
 ) -> None:
-    """B2: 全量退市名录只导入已映射沪深 A 股，B 股/北交所/未映射分别留审计，零可写拒绝。"""
+    """退市全集及回填。"""
     import json
     from hashlib import sha256
 
-    from gr_data.ingest.tushare.replay_actions import import_admitted_delistings
+    from gr_data.ingest.tushare.replay_actions import (
+        import_admitted_delistings,
+        rebuild_delisting_audit,
+        write_delisting_audit,
+    )
 
     with pg_conn.cursor() as cur:
         cur.execute(
@@ -262,20 +269,34 @@ def test_import_admitted_delistings_filters_scope_audits_and_rejects_empty(
             {"ts_code": "900901.SH", "list_status": "D", "delist_date": "20200101"},
             {"ts_code": "201872.SZ", "list_status": "D", "delist_date": "20181226"},
             {"ts_code": "430047.BJ", "list_status": "D", "delist_date": "20240101"},
-            {"ts_code": "600999.SH", "list_status": "D", "delist_date": "20230505"},
         ],
     )
-    audit_file = tmp_path / "delist_audit.json"
-    summary = import_admitted_delistings(pg_conn, mixed_path, audit_path=audit_file)
-    assert summary["admitted_count"] == 1
-    assert summary["verified_db_rows"] == 1
-    assert summary["out_of_scope_count"] == 3
-    assert summary["unmapped_count"] == 1
+    with pg_conn.transaction(force_rollback=True):
+        summary = import_admitted_delistings(pg_conn, mixed_path)
+    with pytest.raises(ValueError, match="differs from the admitted set"):
+        rebuild_delisting_audit(pg_conn, mixed_path)
+    pg_conn.execute(
+        "INSERT INTO market.stock_delisting VALUES (%s,'2025-03-21','tushare',%s)",
+        (delisted_iid, summary["raw_sha256"]),
+    )
+    assert import_admitted_delistings(pg_conn, mixed_path) == summary
     assert summary["delisted_by_id"] == {str(delisted_iid): "2025-03-21"}
-    audit = json.loads(audit_file.read_text(encoding="utf-8"))
+    pg_conn.commit()
+    with pg_conn.transaction(force_rollback=True):
+        pg_conn.execute("UPDATE meta.instruments SET delist_date='2025-03-22'")
+        audit = rebuild_delisting_audit(pg_conn, mixed_path)
+    assert audit == summary["audit_payload"]
     assert len(audit["out_of_scope"]) == 3
-    assert len(audit["unmapped"]) == 1
+    receipt = tmp_path / "delist_audit.json"
+    write_delisting_audit(receipt, audit)
+    assert json.loads(receipt.read_bytes()) == audit
+    from runpy import run_path
 
+    ddl = run_path(str(Path(__file__).parents[3] / "gr-db/tests/test_replay_universe_ddl_pg.py"))
+    with pg_conn.transaction(force_rollback=True):
+        ddl["_publication"](pg_conn, "delist")
+        ddl["_manifest"](pg_conn, "delist", delisting=summary["raw_sha256"])
+        assert import_admitted_delistings(pg_conn, mixed_path) == summary
     # 全部不可写（仅有 B 股和未映射股）必须拒绝开放回放
     unwritable_path = _write_delist(
         "delisted_none.parquet",
@@ -284,5 +305,56 @@ def test_import_admitted_delistings_filters_scope_audits_and_rejects_empty(
             {"ts_code": "600999.SH", "list_status": "D", "delist_date": "20230505"},
         ],
     )
-    with pytest.raises(ValueError, match="No admitted CN-A delisted stocks"):
+    with pytest.raises(ValueError, match="Unmapped in-scope"):
         import_admitted_delistings(pg_conn, unwritable_path)
+
+
+@pytest.mark.parametrize("case", ["rollback", "recover", "extra_stock"])
+def test_audit_recovery_for_invalid_publication(tmp_path, monkeypatch, case):
+    import json
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    import gr_data.diagnosis_daily as daily
+    from gr_data.ingest.tushare import replay_actions
+    from psycopg.pq import TransactionStatus
+
+    @contextmanager
+    def transaction():
+        yield
+        if case == "rollback":
+            raise RuntimeError("commit failed")
+
+    connect = MagicMock()
+    conn = connect.return_value.__enter__.return_value
+    conn.info.transaction_status = TransactionStatus.INTRANS
+    conn.transaction = transaction
+    data = dict(
+        day="2024-01-01",
+        history_start="2020-01-01",
+        version_id="v",
+        replay_bundle={"delisting": {"file": "raw.parquet"}},
+    )
+    monkeypatch.setattr(daily, "connect", connect)
+    monkeypatch.setattr(daily, "_load", lambda _: (data, {}, None, None))
+    monkeypatch.setattr(daily, "_row", lambda *args: {"valid": False})
+    stock, day = "000001.SZ", date(2024, 1, 1)
+    pl.DataFrame(dict(ts_code=[stock], list_status=["D"], delist_date=["20240101"])).write_parquet(
+        tmp_path / "raw.parquet"
+    )
+    monkeypatch.setattr(replay_actions, "read_delisting_coverage", lambda *args: day)
+    conn.cursor.return_value.__enter__.return_value.fetchall.return_value = [(stock, 1, day)]
+    stored = [(1, day, stock)]
+    if case == "extra_stock":
+        stored.append((2, day, "000002.SZ"))
+    conn.execute.return_value.fetchall.return_value = stored
+    audit_path = tmp_path / "replay/delisting_audit.json"
+    if case == "recover":
+        assert daily.apply(MagicMock(), tmp_path)["status"] == "audit_recovered"
+        assert json.loads(audit_path.read_bytes())["delisted_by_id"] == {"1": str(day)}
+    else:
+        error = RuntimeError if case == "rollback" else ValueError
+        match = "commit failed" if case == "rollback" else "differs from the admitted set"
+        with pytest.raises(error, match=match):
+            daily.apply(MagicMock(), tmp_path)
+        assert not audit_path.exists()

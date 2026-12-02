@@ -215,6 +215,20 @@ def cmd_stream(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def cmd_capture_rq_dividends(args: argparse.Namespace, cfg: Config) -> int:
+    """采集指定代码清单的分红。"""
+    from gr_data.common.paths import RawPaths
+    from gr_data.raw import _build_client
+    from gr_data.raw.ricequant.dividend_capture import capture_rq_dividends
+
+    ids = args.order_book_ids.read_text(encoding="utf-8").splitlines()
+    path = capture_rq_dividends(
+        _build_client("ricequant", cfg), ids, RawPaths(cfg.raw_root), batch_size=args.batch_size
+    )
+    print(path)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="gr-data", description="GetRich 数据接入层 CLI")
     p.add_argument("--config", help="配置文件路径", default=None)
@@ -250,6 +264,13 @@ def build_parser() -> argparse.ArgumentParser:
     st.set_defaults(func=cmd_stream)
 
     # 建库与迁移不在这里 —— DDL 的唯一真源是 gr-db，用 `gr-db migrate`。
+
+    rq_div = sub.add_parser("replay-capture-rq-dividends", help="冻结米筐分红与送转全历史")
+    rq_div.add_argument(
+        "--order-book-ids", required=True, type=Path, help="升序去重的在市沪深 A 股代码文件"
+    )
+    rq_div.add_argument("--batch-size", type=int, default=1000)
+    rq_div.set_defaults(func=cmd_capture_rq_dividends)
 
     benchmark = sub.add_parser("benchmark-import", help="导入 Tushare DS08 全收益指数日收益")
     benchmark.add_argument("--prices", required=True, type=Path)

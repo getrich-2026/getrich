@@ -71,6 +71,20 @@ class RicequantClient(Protocol):
     def index_weights(self, code: str, *, date: str) -> pd.Series | None: ...
 
 
+class RicequantDividendClient(Protocol):
+    """分红采集需要的最小接口，独立于行情和风险客户端。"""
+
+    def get_quota(self) -> dict[str, Any]: ...
+
+    def validate_dividend_ids(self, ids: list[str], /) -> None: ...
+
+    def get_dividend(self, order_book_ids: list[str], /) -> pd.DataFrame | None: ...
+
+    def get_split(self, order_book_ids: list[str], /) -> pd.DataFrame | None: ...
+
+    def get_dividend_info(self, order_book_ids: list[str], /) -> pd.DataFrame | None: ...
+
+
 class RqdatacClient:
     """真实 rqdatac SDK 封装。延迟 init。"""
 
@@ -276,6 +290,24 @@ class RqdatacClient:
     def get_quota(self) -> dict[str, Any]:
         """返回账户额度；bytes_limit=0 表示不受限，不代表无剩余额度。"""
         return self._call(self._sdk().user.get_quota)
+
+    def validate_dividend_ids(self, ids: list[str]) -> None:
+        """校验 SDK 分红接口实际使用的合约注册表。"""
+        self._sdk()
+        from rqdatac.services.basic import _all_obid_to_type
+
+        registry = self._call(_all_obid_to_type, self.market)
+        if any(registry.get(code) != ("CS", code) for code in ids):
+            raise PermanentError("RiceQuant rejected dividend request codes")
+
+    def get_dividend(self, order_book_ids: list[str]) -> pd.DataFrame | None:
+        return self._call(self._sdk().get_dividend, order_book_ids, market=self.market)
+
+    def get_split(self, order_book_ids: list[str]) -> pd.DataFrame | None:
+        return self._call(self._sdk().get_split, order_book_ids, market=self.market)
+
+    def get_dividend_info(self, order_book_ids: list[str]) -> pd.DataFrame | None:
+        return self._call(self._sdk().get_dividend_info, order_book_ids, market=self.market)
 
     def index_components(self, code: str, *, date: str) -> tuple[list[str], object] | None:
         """查询指定业务日的完整成员及原始入库时间，不降级为无时间列表。"""

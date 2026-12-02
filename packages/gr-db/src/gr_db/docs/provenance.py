@@ -35,6 +35,26 @@ def load_registry() -> tuple[RegistryEntry, ...]:
     Time Complexity: O(r log r)，r 为注册项数。
     Space Complexity: O(r)。
     """
+    from gr_data.ingest.ricequant.replay_actions import DATASET_CONTRACTS
+
+    delist_keys = ("instrument_id", "delist_date", "raw_sha256")
+    benchmark_keys = ("instrument_id", "version", "dt")
+    replay = {
+        "dividend": DATASET_CONTRACTS["rq_dividend"],
+        "stock_basic/delisted": (
+            TableContract(
+                "market", "stock_delisting", (*delist_keys, "source", "source_symbol"), delist_keys
+            ),
+        ),
+        "total_return": (
+            TableContract(
+                "market",
+                "index_total_return_1d",
+                (*benchmark_keys, "simple_return", "source"),
+                benchmark_keys,
+            ),
+        ),
+    }
     entries: list[RegistryEntry] = []
     for provider in _PROVIDERS:
         module = importlib.import_module(f"gr_data.ingest.{provider}")
@@ -45,6 +65,10 @@ def load_registry() -> tuple[RegistryEntry, ...]:
                 if dataset in registry:
                     raise ValueError(f"Duplicate ingest dataset declaration: {provider}.{dataset}")
                 registry[dataset] = contracts
+            if provider == "tushare":
+                registry.update(replay)
+            elif provider == "ricequant":
+                registry.update(DATASET_CONTRACTS)
         entries.extend(
             (provider, dataset, importer) for dataset, importer in sorted(registry.items())
         )

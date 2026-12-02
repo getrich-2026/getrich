@@ -40,6 +40,7 @@ from gr_data.ingest.base import IngestContext
 from gr_data.ingest.ricequant.riskmodel import _model_run_id, run_risk_ingest
 from gr_data.ingest.tushare.financial import normalize_annual_roe, write_annual_roe
 from gr_data.ingest.tushare.industry import IndustrySnapshot, write_industry_snapshot
+from gr_data.ingest.tushare.replay_actions import rebuild_delisting_audit, write_delisting_audit
 
 from ._bridge import publication_connection
 from .collect import (
@@ -481,9 +482,17 @@ async def _apply(
         (data["version_id"],),
     )
     if old:
+        result = {"version_id": data["version_id"], "replay": True, "business_rows_written": 0}
+        if artifact is not None and data.get("replay_bundle") is not None:
+            audit = artifact / "replay" / "delisting_audit.json"
+            if not audit.exists():
+                original = artifact / data["replay_bundle"]["delisting"]["file"]
+                result["delisting_audit"] = rebuild_delisting_audit(conn, original)
         if not old["valid"]:
-            raise ValueError("Existing daily publication is invalid; prepare a new observation")
-        return {"version_id": data["version_id"], "replay": True, "business_rows_written": 0}
+            if "delisting_audit" not in result:
+                raise ValueError("Existing daily publication is invalid; prepare a new observation")
+            result["status"] = "audit_recovered"
+        return result
     if get_importer_version(require_clean=True) != data["importer_version"]:
         raise ValueError("Importer changed since phase A; prepare a new artifact before writing")
     current = latest_publication(conn)
@@ -571,13 +580,15 @@ async def _apply(
         expected_owner=data["owners"].get("fundamental.indicator_q"),
     )
     replay_manifest: dict[str, Any] | None = None
+    delisting_audit = None
     benchmarks_manifest: list[dict[str, Any]] = []
     if data.get("replay_bundle") is not None:
         if artifact is None:
             raise ValueError("Replay bundle apply requires artifact path")
-        replay_manifest, benchmarks_manifest, _delist_res = apply_replay_bundle(
+        replay_manifest, benchmarks_manifest, delist_result = apply_replay_bundle(
             conn, artifact, data["replay_bundle"], day=day
         )
+        delisting_audit = delist_result["audit_payload"]
     if not benchmarks_manifest:
         benchmarks_manifest = reverify_existing_benchmarks(
             conn,
@@ -759,6 +770,7 @@ async def _apply(
         "run_id": str(run_id),
         "receipt_id": str(run["receipt_id"]),
         "fingerprints": fp,
+        **({"delisting_audit": delisting_audit} if delisting_audit is not None else {}),
     }
 
 
@@ -781,11 +793,19 @@ def apply(pg: PgConfig, artifact: Path, *, fail_after: str | None = None) -> dic
                     fail_after=fail_after,
                 )
             )
+        attempt_metadata["database_committed"] = True
+        delisting_audit = result.pop("delisting_audit", None)
+        if delisting_audit is not None:
+            write_delisting_audit(artifact / "replay" / "delisting_audit.json", delisting_audit)
+        if result.get("status") == "audit_recovered":
+            write_json(artifact / "status.json", {"phase": "B", **result})
+            return result
         with connect(pg) as conn, conn.transaction():
             if not _row(
                 conn, "SELECT diag.publication_is_valid(%s) AS valid", (result["version_id"],)
             )["valid"]:
                 raise ValueError("Publication invalidated after commit; inspect external writes")
+        attempt_metadata.pop("database_committed", None)
         result.update(attempt_metadata)
         write_json(artifact / "status.json", {"phase": "B", "status": "published", **result})
         return result
