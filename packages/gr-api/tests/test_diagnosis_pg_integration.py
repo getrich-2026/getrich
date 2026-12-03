@@ -13,17 +13,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from runpy import run_path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import FastAPI
+from gr_api.deps import get_db, require_user
 from gr_api.errors import ApiError, Conflict
+from gr_api.routers import diagnosis as diag_router
 from gr_api.schemas.diagnosis import (
     CalculationOptions,
     HoldingItem,
@@ -31,7 +38,10 @@ from gr_api.schemas.diagnosis import (
     RecomputeRequest,
     SnapshotRequest,
 )
-from gr_api.services import diagnosis as svc
+from gr_api.schemas.diagnosis_response import DataQualityResponse, DiagnosisResult, ReportResponse
+from gr_api.services import diagnosis as svc, diagnosis_publication as pub_mode
+from gr_db import POSTGRES_DDL_DIR
+from httpx import ASGITransport, AsyncClient
 
 
 if TYPE_CHECKING:
@@ -654,8 +664,9 @@ async def _replay_request(dsn, tmp_path, replay_helpers, monkeypatch, *, legacy=
     return request, version
 
 
-async def _submit(conn, request):
-    accepted, _ = await svc.create_snapshot(conn, request, user_id=None)
+async def _submit(conn, request, key=None):
+    accepted, code = await svc.create_snapshot(conn, request, user_id=None, idempotency_key=key)
+    assert code == 201
     sid = UUID(accepted["snapshot_id"])
     return sid, await svc.get_result(conn, sid, user_id=None)
 
@@ -664,9 +675,27 @@ async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
     diagnosis_dsn, tmp_path, replay_helpers, monkeypatch
 ):
     request, version = await _replay_request(diagnosis_dsn, tmp_path, replay_helpers, monkeypatch)
+    key = uuid4().hex
+    original_compute = svc._compute_plan
+
+    async def compute(*args, **kwargs):
+        payload, facts = await original_compute(*args, **kwargs)
+        facts.setdefault("industry_names", {})["fixture-sector"] = "冻结行业标签"
+        return payload, facts
+
+    monkeypatch.setattr(svc, "_compute_plan", compute)
     async with await _connect(diagnosis_dsn) as conn:
         async with svc.publication.consistent_read(conn, mutation=True):
-            sid, first = await _submit(conn, request)
+            sid, first = await _submit(conn, request, key)
+            await _assert_frozen_result(conn, sid, first)
+            cur = await conn.execute(
+                "SELECT payload FROM diag.diagnosis_run WHERE data_fingerprint=%s", (version,)
+            )
+            cached = await cur.fetchall()
+            assert cached and all(
+                row["payload"] and not ({"blindspots", "profile"} & row["payload"].keys())
+                for row in cached
+            )
         original = first["plans"][0]["section_c"]["value"]["replay"]["value"]
         assert first["data_fingerprint"] == version
         assert original["nav"] == [1.0, 1.05] and len(original["limiting_instrument_ids"]) == 2
@@ -683,7 +712,9 @@ async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
                     RecomputeRequest(options=CalculationOptions(benchmark="H00905.CSI")),
                     user_id=None,
                 )
-                second = await svc.get_result(conn, UUID(accepted["snapshot_id"]), user_id=None)
+                rerun_id = UUID(accepted["snapshot_id"])
+                second = await svc.get_result(conn, rerun_id, user_id=None)
+                await _assert_frozen_result(conn, rerun_id, second)
         assert second["plans"][0]["section_c"]["value"]["replay"]["value"] == original
 
         async with (
@@ -699,19 +730,15 @@ async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
             )
             await conn.execute("SET LOCAL session_replication_role = 'origin'")
             # 改用未缓存的权重组合，让方案重新核验封存成员。
-            request.plans[0].holdings = [
+            tampered = request.model_copy(deep=True)
+            tampered.plans[0].holdings = [
                 HoldingItem(symbol="600000.SH", weight=Decimal("0.6")),
                 HoldingItem(symbol="000001.SZ", weight=Decimal("0.4")),
             ]
-            request.plans.append(
-                PortfolioPlan(
-                    plan_id="covered",
-                    holdings=[
-                        HoldingItem(symbol="000001.SZ"),
-                    ],
-                )
+            tampered.plans.append(
+                PortfolioPlan(plan_id="covered", holdings=[HoldingItem(symbol="000001.SZ")])
             )
-            _, result = await _submit(conn, request)
+            _, result = await _submit(conn, tampered)
             missing, covered = [p["section_c"] for p in result["plans"]]
             assert missing["reason_code"] == "data_not_validated"
             assert covered["status"] == "ready"
@@ -723,6 +750,10 @@ async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
             )
             with pytest.raises(ApiError, match="publication is unavailable"):
                 await svc.publication.require_publication(conn, version)
+
+        await _assert_frozen_reads(
+            conn, diagnosis_dsn, request, key, sid, first, version, monkeypatch
+        )
 
 
 @pytest.fixture
@@ -737,13 +768,19 @@ async def test_manual_v1_publication_report_and_recompute(
     req, version = await _replay_request(
         legacy_dsn, tmp_path, replay_helpers, monkeypatch, legacy=True
     )
+    req.spec_version = "v1-model-20261031"
     async with await _connect(legacy_dsn) as conn:
+        # 此用例在同一连接内模拟 064 前后的查询形状。
+        conn.prepare_threshold = None
         async with svc.publication.consistent_read(conn, mutation=True):
             pub = await svc.publication.require_publication(conn)
             assert pub["available_options"]["replay"]["version"] == "pa12-local-v1"
             sid, report = await _submit(conn, req)
             assert report["data_fingerprint"] == version
             await svc.recompute_snapshot(conn, sid, RecomputeRequest(), user_id=None)
+        for carrier in ("7.5", "7.6"):
+            async with _rollback_publication(conn):
+                await _assert_legacy_carrier_across_064(conn, sid, carrier)
         async with conn.transaction():
             await conn.execute(
                 """INSERT INTO diag.data_version_invalidation
@@ -756,3 +793,419 @@ async def test_manual_v1_publication_report_and_recompute(
             assert result["plans"][0]["section_c"]["value"]["replay"]["value"]["nav"] == [1.0, 1.0]
             with pytest.raises(Conflict):
                 await svc.recompute_snapshot(conn, sid, RecomputeRequest(), user_id=None)
+
+
+async def test_cold_run_without_publication_is_not_reused(
+    legacy_dsn, tmp_path, replay_helpers, monkeypatch
+):
+    request, version = await _replay_request(legacy_dsn, tmp_path, replay_helpers, monkeypatch)
+    async with await _connect(legacy_dsn) as conn:
+        off_id, off = await _submit(conn, request)
+        frozen = await _frozen(conn, off_id)
+        assert off["data_fingerprint"] == version
+        assert off["plans"][0]["cov"]["forward_model"] is None
+        assert off["plans"][0]["section_c"]["status"] == "unavailable"
+        cursor = await conn.execute(
+            """SELECT r.run_id,r.status,p.weight_mode,p.resolved_holdings,p.input_context
+               FROM diag.snapshot_run sr JOIN diag.diagnosis_run r USING(run_id)
+               JOIN diag.portfolio_plan p USING(snapshot_id,plan_index) WHERE sr.snapshot_id=%s""",
+            (off_id,),
+        )
+        old = await cursor.fetchone()
+        assert old and old["status"] == "succeeded"
+        legacy = dict(
+            payload_schema_version=svc.PAYLOAD_SCHEMA_VERSION,
+            weight_mode=old["weight_mode"],
+            resolved_holdings=old["resolved_holdings"],
+            resolved_as_of_date=off["as_of_date"],
+            spec_version=off["spec_version"],
+            data_fingerprint=version,
+            resolved_options=off["options"],
+            full_input_scope_hash=svc.diagnosis_scope.cache_scope(old["input_context"]),
+        )
+        await conn.execute(
+            "UPDATE diag.diagnosis_run SET calculation_hash=%s WHERE run_id=%s",
+            (svc._sha256(svc._canonical_json(legacy)), old["run_id"]),
+        )
+        await conn.commit()
+        off_new, _ = await _submit(conn, request)
+        await conn.rollback()
+        async with pub_mode.consistent_read(conn, mutation=True):
+            new_id, _ = await _submit(conn, request, uuid4().hex)
+            rerun, _ = await svc.recompute_snapshot(
+                conn, off_id, RecomputeRequest(), user_id=None, idempotency_key=uuid4().hex
+            )
+            ids = [off_id, off_new, new_id, UUID(rerun["snapshot_id"])]
+            rows = await _runs(conn, ids)
+            bindings = {r["snapshot_id"]: r["run_id"] for r in rows}
+            assert bindings[off_id] == old["run_id"]
+            assert len({bindings[i] for i in ids[:3]}) == 3
+            assert bindings[new_id] == bindings[ids[3]]
+            for sid in ids[2:]:
+                result = (await _frozen(conn, sid))["result_payload"]
+                for field in ("data_fingerprint", "spec_version", "as_of_date", "options"):
+                    assert result[field] == off[field]
+                plan = result["plans"][0]
+                assert plan["section_b"]["value"]["model_coverage"]["status"] == "complete"
+                assert plan["cov"]["forward_model"] is not None
+                assert plan["section_c"]["value"]["replay"]["value"]["nav"] == [1.0, 1.05]
+            now_on = await svc.get_result(conn, off_id, user_id=None)
+            assert now_on == {**off, "publication": now_on["publication"]}
+            assert await _frozen(conn, off_id) == frozen
+
+
+async def _runs(conn, ids):
+    cur = await conn.execute(
+        "SELECT snapshot_id,run_id FROM diag.snapshot_run WHERE snapshot_id=ANY(%s)", (ids,)
+    )
+    return await cur.fetchall()
+
+
+async def _frozen(conn, sid):
+    cur = await conn.execute(
+        "SELECT status,result_payload,xmin::text AS revision FROM diag.portfolio_snapshot "
+        "WHERE snapshot_id=%s",
+        (sid,),
+    )
+    row = await cur.fetchone()
+    assert row is not None
+    return row
+
+
+async def _assert_frozen_result(conn, sid, result):
+    row = await _frozen(conn, sid)
+    assert row["status"] == result["run_status"] == "partially_succeeded"
+    assert row["result_payload"] == result
+    assert result["spec_version"] == "v2-full-20261201"
+    publication = DiagnosisResult.model_validate(result).publication
+    assert publication is not None and publication.calibrated is False
+    assert publication.model_run_id and publication.units_evidence
+    exposure = result["plans"][0]["section_a"]["value"]
+    assert exposure["industry_labels"]["fixture-sector"] == "冻结行业标签"
+    assert any("calibrated=false" in item for item in result["disclosures"])
+    assert result["disclosures"] == result["data_quality"]["forced_disclosures"]
+    issues = result["data_quality"]["plans"][0]["issues"]
+    assert any(i["paths"][0].startswith("/blindspots/value/") for i in issues)
+
+
+@asynccontextmanager
+async def _rollback_publication(conn):
+    async with pub_mode.consistent_read(conn, mutation=True), conn.transaction(force_rollback=True):
+        yield
+
+
+async def _assert_frozen_reads(conn, dsn, request, key, sid, result, version, monkeypatch):
+    async with conn.transaction():
+        token = (await svc.create_share_token(conn, sid, user_id=None))["token"]
+    off_id, off = await _submit(conn, request)
+    assert off["data_fingerprint"] == version and off["publication"] is None
+    unfreshed = await _frozen(conn, off_id)
+    assert unfreshed["result_payload"] == off
+    original_row = await _frozen(conn, sid)
+    await conn.rollback()
+    async with pub_mode.consistent_read(conn):
+        now_on = await svc.get_result(conn, off_id, user_id=None)
+        publication = DiagnosisResult.model_validate(now_on).publication
+        assert publication is not None
+        assert publication.status == "available" and publication.recomputable
+        for field in ("scope_type", "scope_id", "declared_metrics"):
+            assert now_on["publication"][field] == result["publication"][field]
+        assert (
+            publication.model_run_id is publication.calibrated is publication.units_evidence is None
+        )
+        assert await _frozen(conn, off_id) == unfreshed
+
+    async with _rollback_publication(conn):
+        await conn.execute(
+            """UPDATE diag.portfolio_snapshot SET result_payload=jsonb_set(
+                   result_payload, '{publication,declared_metrics}',
+                   (result_payload #> '{publication,declared_metrics}') - 'l4_effective_count')
+               WHERE snapshot_id=%s""",
+            (sid,),
+        )
+        for detail in (None, "holdings"):
+            on = await svc.get_report(conn, sid, user_id=None, detail=detail)
+            switch = pub_mode.enabled.set(False)
+            try:
+                off_report = await svc.get_report(conn, sid, user_id=None, detail=detail)
+            finally:
+                pub_mode.enabled.reset(switch)
+            assert off_report["publication"] is None
+            assert off_report["sections"] == on["sections"]
+            risk = next(
+                s["content"]["value"] for s in on["sections"] if s["section_id"] == "sealed:risk"
+            )
+            metrics = {
+                card["metric_id"].split(":")[0]
+                for block in risk
+                if block["type"] == "metric_cards"
+                for card in block["items"]
+            }
+            assert {"volatility.forward", "risk_contribution_ratio", "l4_largest_source"} <= metrics
+            assert "l4_effective_count" not in metrics
+            assert not any(b.get("text", "").startswith("L4") for b in risk)
+            assert any(b["type"] == "holding_risk_comparison" for b in risk) is (detail is not None)
+
+    async def get_conn():
+        async with await _connect(dsn) as db:
+            yield db
+
+    connection = asynccontextmanager(get_conn)
+
+    async def user():
+        return str(uuid4())
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("冻结 GET 重新组装或查询口径")
+
+    # 失效由第二连接提交；同时间的两条按 event_key 稳定排序。
+    async with connection() as writer, writer.transaction():
+        await writer.execute(
+            """INSERT INTO diag.data_version_invalidation
+                   (data_version_id,event_key,reason,dataset_key,partition_key,invalidated_at)
+               VALUES (%s,'z','last','meta.instruments','fixture','2026-12-02'),
+                      (%s,'b','second','meta.instruments','fixture','2026-12-01'),
+                      (%s,'a','first','meta.instruments','fixture','2026-12-01')""",
+            (version, version, version),
+        )
+
+    app = FastAPI()
+    app.state.settings = SimpleNamespace(web=SimpleNamespace(diagnosis_publications_enabled=True))
+    app.include_router(diag_router.router, prefix="/v1")
+    app.dependency_overrides[get_db] = get_conn
+    app.dependency_overrides[require_user] = user
+    monkeypatch.setattr(diag_router.pg_pool, "connection", connection)
+    monkeypatch.setattr(svc, "get_active_spec_version", forbidden)
+    monkeypatch.setattr(svc.presentation, "assemble", forbidden)
+    expected = dict(
+        result,
+        publication=dict(
+            result["publication"],
+            status="invalidated",
+            recomputable=False,
+            invalidation_reasons=["first", "second", "last"],
+        ),
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        root = f"/v1/diagnosis/snapshots/{sid}"
+        for route in ("result", "report", "data-quality", "stream"):
+            response = await client.get(f"{root}/{route}")
+            assert response.status_code == 200
+            if route == "stream":
+                frames = [
+                    line[6:] for line in response.text.splitlines() if line.startswith("data: ")
+                ]
+                assert [json.loads(frame) for frame in frames][-1] == expected
+                continue
+            data = response.json()["data"]
+            if route == "result":
+                assert data == expected
+            else:
+                model = ReportResponse if route == "report" else DataQualityResponse
+                model.model_validate(data)
+        assert (await client.get(f"/v1/diagnosis/share/{token}/report")).status_code == 200
+
+    async with pub_mode.consistent_read(conn, mutation=True):
+        with pytest.raises(Conflict) as error:
+            await svc.recompute_snapshot(
+                conn, sid, RecomputeRequest(), user_id=None, idempotency_key=uuid4().hex
+            )
+        assert error.value.http_status == 409
+        replay, code = await svc.create_snapshot(conn, request, user_id=None, idempotency_key=key)
+        assert code == 200 and replay["snapshot_id"] == str(sid)
+        assert await _frozen(conn, sid) == original_row
+
+
+async def test_turning_publication_on_for_unpublished_frozen_snapshot(diagnosis_db):
+    from psycopg.types.json import Jsonb
+
+    db, owner, _ = diagnosis_db
+    scope = dict(holdings=[], portfolio_hash="scope", metrics=["volatility"], private="hidden")
+    await db.execute(
+        "UPDATE diag.data_version SET available_options=%s WHERE data_version_id=%s",
+        (Jsonb({"publication_scope": scope}), _DATA_VERSION),
+    )
+    request = _request("unpublished", [HoldingItem(symbol=_SYMBOL_A)])
+    accepted, _ = await svc.create_snapshot(db, request, user_id=str(owner))
+    sid = UUID(accepted["snapshot_id"])
+    before = await _frozen(db, sid)
+    await db.commit()
+    async with pub_mode.consistent_read(db):
+        result = await svc.get_result(db, sid, user_id=str(owner))
+        DiagnosisResult.model_validate(result)
+        assert result["publication"] == {
+            "scope_type": "exact_portfolio",
+            "scope_id": "scope",
+            "declared_metrics": ["volatility"],
+            "status": "unpublished",
+            "recomputable": False,
+            "invalidation_reasons": ["input_version_unavailable"],
+            "model_run_id": None,
+            "calibrated": None,
+            "units_evidence": None,
+        }
+        assert result == {**before["result_payload"], "publication": result["publication"]}
+        assert await _frozen(db, sid) == before
+
+
+async def _assert_legacy_carrier_across_064(db, sid, carrier):
+    raw = POSTGRES_DDL_DIR / "064_diag_v2_finalization.sql"
+    await db.execute(
+        """UPDATE diag.diagnosis_run AS r SET payload_schema_version=%s,
+               payload=CASE WHEN %s='7.5' THEN payload #- '{section_c,value,period_comparison}'
+                            ELSE payload END
+           FROM diag.snapshot_run AS sr WHERE sr.snapshot_id=%s AND r.run_id=sr.run_id""",
+        (carrier, carrier, sid),
+    )
+    await db.execute(
+        "ALTER TABLE diag.portfolio_snapshot DROP COLUMN status, DROP COLUMN result_payload"
+    )
+    before = await svc.get_result(db, sid, user_id=None)
+    assert before["spec_version"] == "v1-model-20261031"
+    assert before["run_status"] == "partially_succeeded"
+    (plan,) = before["plans"]
+    assert plan["run_status"] == "partially_succeeded"
+    hits = plan["blindspots"]["value"]
+    assert all(hit["status"] == "unavailable" for hit in hits)
+    assert [hit["reason_code"] for hit in hits] == ["spec_not_defined"] * 2 + [
+        "feature_not_available"
+    ] * 2
+    profile = plan["profile"]
+    assert (profile["status"], profile["reason_code"]) == ("unavailable", "spec_not_defined")
+    quality = before["data_quality"]
+    disclosures = before["disclosures"]
+    assert quality["forced_disclosures"] == disclosures
+    for prefix in (
+        "本报告基于 ",
+        "本报告分析当前输入持仓",
+        "历史相关性与个股历史年化波动率",
+        "历史回放按当前配置假设买入持有",
+        "风险模型 calibrated=false；",
+    ):
+        assert any(text.startswith(prefix) for text in disclosures)
+        assert any(text.startswith(prefix) for text in quality["forced_disclosures"])
+    (plan_quality,) = quality["plans"]
+    assert plan_quality.keys() == {"plan_id", "issues", "coverage_summary", "forced_disclosures"}
+    assert plan_quality["plan_id"] == "legacy"
+    assert plan_quality["coverage_summary"]["symbol_resolution"] == 1
+    assert any(
+        i["code"] == "spec_not_defined" and i["paths"] == ["/profile"]
+        for i in plan_quality["issues"]
+    )
+    pub = before["publication"]
+    assert pub["status"] == "available" and pub["recomputable"] is True
+    assert pub["invalidation_reasons"] == []
+    assert pub["calibrated"] is False and "volatility" in pub["declared_metrics"]
+    cur = await db.execute(
+        """SELECT available_options->'publication_scope' AS scope, run_id::text AS model_run_id
+           FROM diag.data_version JOIN diag.data_version_component USING(data_version_id)
+           WHERE data_version_id=%s AND dataset_key='factor.risk_bundle'""",
+        (before["data_fingerprint"],),
+    )
+    row = await cur.fetchone()
+    assert row and pub["scope_type"] == row["scope"]["scope_type"] == "security_universe"
+    assert pub["scope_id"] == row["scope"]["universe_admission_id"]
+    assert pub["model_run_id"] == row["model_run_id"] and pub["model_run_id"]
+    assert set(pub["declared_metrics"]) == set(row["scope"]["metrics"])
+    assert pub["units_evidence"] == {
+        "source_units": {
+            "covariance": "dec2_annual",
+            "specific_risk": "dec_annual",
+            "factor_return": "dec_daily",
+            "specific_return": "dec_daily",
+        },
+        "evidence": "fixture",
+        "stored_variance": "pct2_annual",
+    }
+    history = plan["section_c"]["value"]
+    assert history["replay"]["value"]["nav"] == [1.0, 1.0]
+    assert (history["period_comparison"] is None) is (carrier == "7.5")
+    await db.execute(raw.read_text(encoding="utf-8"))
+    assert (await _frozen(db, sid))["result_payload"] is None
+    assert await svc.get_result(db, sid, user_id=None) == before
+
+
+async def test_publication_concurrent_idempotency_and_atomic_assembly(
+    legacy_dsn, tmp_path, replay_helpers, monkeypatch
+):
+    request, version = await _replay_request(legacy_dsn, tmp_path, replay_helpers, monkeypatch)
+
+    async def submit(body, key=None):
+        async with (
+            await _connect(legacy_dsn) as conn,
+            pub_mode.consistent_read(conn, mutation=True),
+        ):
+            return await svc.create_snapshot(conn, body, user_id=None, idempotency_key=key)
+
+    same_key = uuid4().hex
+    same = await asyncio.gather(submit(request, same_key), submit(request, same_key))
+    assert sorted(code for _, code in same) == [200, 201]
+    assert same[0][0]["snapshot_id"] == same[1][0]["snapshot_id"]
+
+    renamed = request.model_copy(deep=True)
+    renamed.plans[0].plan_id = "other"
+    renamed.plans[0].label = "另一个方案"
+    new_key = uuid4().hex
+    conflict = await asyncio.gather(
+        submit(request, new_key), submit(renamed, new_key), return_exceptions=True
+    )
+    assert sum(isinstance(item, Conflict) for item in conflict) == 1
+    assert sum(isinstance(item, tuple) and item[1] == 201 for item in conflict) == 1
+
+    separate = await asyncio.gather(submit(request), submit(renamed))
+    ids = [UUID(accepted["snapshot_id"]) for accepted, _ in separate]
+    assert ids[0] != ids[1]
+    async with await _connect(legacy_dsn) as conn:
+        rows = await _runs(conn, ids)
+        assert len(rows) == 2 and rows[0]["run_id"] == rows[1]["run_id"]
+        left, right = [(await _frozen(conn, sid))["result_payload"]["plans"][0] for sid in ids]
+        assert (left["plan_id"], right["plan_id"]) == (request.plans[0].plan_id, "other")
+        assert left["label"] is None and right["label"] == "另一个方案"
+
+    original = svc._compute_plan
+
+    async def compute(*args, **kwargs):
+        if kwargs["item"].plan_id == "broken":
+            raise RuntimeError("fixture calculation failure")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_compute_plan", compute)
+    broken = PortfolioPlan(plan_id="broken", holdings=[HoldingItem(symbol="600000.SH")])
+    mixed = request.model_copy(update={"plans": [request.plans[0], broken]})
+    failed = request.model_copy(update={"plans": [broken]})
+    terminal = await asyncio.gather(submit(mixed), submit(failed))
+    async with await _connect(legacy_dsn) as conn:
+        states = (["partially_succeeded", "failed"], ["failed"])
+        for (accepted, code), expected in zip(terminal, states, strict=True):
+            row = await _frozen(conn, UUID(accepted["snapshot_id"]))
+            assert code == 201 and row["status"] == expected[0]
+            assert [p["run_status"] for p in row["result_payload"]["plans"]] == expected
+
+    async def counts(conn):
+        cur = await conn.execute(
+            """SELECT ARRAY[
+                (SELECT count(*) FROM diag.portfolio_snapshot WHERE data_fingerprint=%s),
+                (SELECT count(*) FROM diag.diagnosis_run WHERE data_fingerprint=%s),
+                (SELECT count(*) FROM diag.portfolio_plan), (SELECT count(*) FROM diag.snapshot_run)
+            ] AS counts""",
+            (version, version),
+        )
+        return await cur.fetchone()
+
+    unique = request.model_copy(deep=True)
+    unique.plans[0].holdings[0].weight = Decimal("0.51")
+    unique.plans[0].holdings[1].weight = Decimal("0.49")
+    async with await _connect(legacy_dsn) as observer:
+        baseline = await counts(observer)
+        error = RuntimeError("fixture final assembly failure")
+        with monkeypatch.context() as patch:
+            patch.setattr(svc.presentation, "assemble", Mock(side_effect=error))
+            with pytest.raises(RuntimeError, match=str(error)):
+                await submit(unique, same_key + "-retry")
+        assert await counts(observer) == baseline
+        recovered, code = await submit(unique, same_key + "-retry")
+        assert code == 201
+        assert (await _frozen(observer, UUID(recovered["snapshot_id"])))["status"] in {
+            "succeeded",
+            "partially_succeeded",
+        }

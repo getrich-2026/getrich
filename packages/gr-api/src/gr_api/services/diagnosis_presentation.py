@@ -7,10 +7,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from typing import Any
 
+from gr_api.diagnosis_calc.blindspots import (
+    detect_blindspots,
+    is_true_single_stock,
+    qualitative_enabled,
+)
 from gr_api.diagnosis_calc.comparison import compute_rebalance_comparison
 from gr_api.diagnosis_calc.coverage import (
     apply_exposure_coverage,
@@ -21,6 +26,7 @@ from gr_api.diagnosis_calc.coverage import (
 from gr_api.diagnosis_calc.exposure import MISSING_OR_INVALID, NON_POSITIVE, UNCLASSIFIED
 from gr_api.diagnosis_calc.holding_risk import compute_holding_risk_comparison
 from gr_api.diagnosis_calc.metrics import has_value
+from gr_api.diagnosis_calc.profile import build_profile
 from gr_api.schemas.diagnosis_response import (
     DataQualityResponse,
     DiagnosisResult,
@@ -135,7 +141,9 @@ def _failed_plan(base: dict[str, Any], requested: list[str]) -> dict[str, Any]:
     }
 
 
-def _plan_issues(plan: dict[str, Any], facts: dict[str, Any]) -> list[dict[str, Any]]:
+def _plan_issues(
+    plan: dict[str, Any], facts: dict[str, Any], *, qualitative: bool
+) -> list[dict[str, Any]]:
     """把输入回显、指标降级、区块不可用和数据缺口整理成可定位的数据质量项。"""
     summary = plan["input"]
     issues = [
@@ -149,11 +157,11 @@ def _plan_issues(plan: dict[str, Any], facts: dict[str, Any]) -> list[dict[str, 
     ]
     for key in SECTION_IDS:
         section = plan[key]
-        if section["status"] == "unavailable":
+        if not qualitative and section["status"] == "unavailable":
             issues.append(
                 {"code": section["reason_code"], "reason": section["reason"], "paths": [f"/{key}"]}
             )
-        elif section["status"] == "failed":
+        elif section["status"] == "failed" and (not qualitative or plan["run_status"] == "failed"):
             issues.append(
                 {
                     "code": section["error"]["code"],
@@ -161,7 +169,7 @@ def _plan_issues(plan: dict[str, Any], facts: dict[str, Any]) -> list[dict[str, 
                     "paths": [f"/{key}"],
                 }
             )
-    if plan["section_a"]["status"] == "ready":
+    if not qualitative and plan["section_a"]["status"] == "ready":
         for key, metric in plan["section_a"]["value"].items():
             if key == "industry_labels":
                 continue
@@ -231,6 +239,185 @@ def _plan_issues(plan: dict[str, Any], facts: dict[str, Any]) -> list[dict[str, 
     return issues
 
 
+# 适用路径同时用于方案状态、画像和数据质量。
+_A_CORE = (
+    "topn",
+    "hhi",
+    "l1_count",
+    "l2_effective_count",
+    "industry_distribution",
+    "max_industry",
+    "market_distribution",
+    "asset_category_distribution",
+    "mktcap_distribution",
+    "pb_distribution",
+    "instrument_facts",
+)
+_B_MODEL = (
+    "annual_variance",
+    "daily_prediction_volatility",
+    "risk_contribution",
+    "risk_contribution_ratio",
+    "marginal_risk_contribution",
+    "l3_effective_count",
+    "l4_effective_count",
+    "l4_market_source_share",
+    "l4_largest_source",
+)
+_C_CORE = (
+    "replay",
+    "replay_volatility",
+    "portfolio_beta",
+    "portfolio_benchmark_correlation",
+    "max_drawdown",
+    "current_drawdown",
+    "var",
+    "cvar",
+)
+_D_FORWARD = ("correlation", "avg_pairwise_correlation", "high_correlation_pairs")
+_OPTIONAL_SECTION_REASONS = ("not_applicable", "feature_not_available")
+
+
+def _core_paths(
+    plan: dict[str, Any],
+    options: dict[str, Any],
+    admitted: set[str] | None,
+) -> Iterator[tuple[str, dict[str, Any], bool]]:
+    """逐个返回适用区块或指标，第三项表示该路径是否通过。"""
+    for section_id in ("section_a", "section_b", "section_c", "section_d"):
+        section = plan[section_id]
+        path = f"/{section_id}"
+        if section_id == "section_c" and options.get("replay_start") is None:
+            yield path, section, section.get("reason_code") in _OPTIONAL_SECTION_REASONS
+            continue
+        if section["status"] != "ready":
+            yield path, section, False
+            continue
+
+        value = section["value"]
+        metrics: list[tuple[str, dict[str, Any] | None]]
+        if section_id == "section_a":
+            metrics = [(key, value.get(key)) for key in _A_CORE]
+        elif section_id == "section_b":
+            metrics = [
+                (key, value.get(key)) for key in _B_MODEL if admitted is None or key in admitted
+            ]
+            metrics.extend(
+                [
+                    (
+                        "volatility/by_method/forward",
+                        value["volatility"]["by_method"].get("forward"),
+                    ),
+                    ("instrument_betas", value.get("instrument_betas")),
+                ]
+            )
+            for idx, item in enumerate((value.get("instrument_betas") or {}).get("value") or []):
+                fields = ["historical_volatility"]
+                if options.get("benchmark_instrument_id") is not None:
+                    fields.extend(["beta", "benchmark_correlation"])
+                metrics.extend(
+                    (f"instrument_betas/value/{idx}/{key}", item.get(key)) for key in fields
+                )
+        elif section_id == "section_c":
+            metrics = [(key, value.get(key)) for key in _C_CORE]
+            if value.get("period_comparison") is not None:
+                metrics.append(("period_comparison", value["period_comparison"]))
+        else:
+            metrics = [
+                (f"{key}/by_method/forward", value[key]["by_method"].get("forward"))
+                for key in _D_FORWARD
+            ]
+            metrics.append(("style_exposure", value.get("style_exposure")))
+
+        for key, item in metrics:
+            metric = item or {}
+            # JSON 中不适用的数值指标用 unavailable + reason_code 表达。
+            passes = (
+                has_value(metric)
+                or metric.get("status") == "not_applicable"
+                or metric.get("reason_code") == "not_applicable"
+            )
+            yield f"{path}/value/{key}", metric, passes
+
+
+def _issue(path: str, item: dict[str, Any]) -> dict[str, Any]:
+    error = item.get("error") or {}
+    return {
+        "code": item.get("reason_code") or error.get("code") or "data_not_validated",
+        "reason": item.get("reason") or error.get("message") or "适用的诊断指标当前不可用。",
+        "paths": [path],
+    }
+
+
+def _qualitative_status(
+    plan: dict[str, Any],
+    params: dict[str, Any],
+    options: dict[str, Any],
+    admitted: set[str] | None,
+) -> list[dict[str, Any]]:
+    paths = list(_core_paths(plan, options, admitted))
+    gaps = [_issue(path, item) for path, item, passes in paths if not passes]
+    degraded = [_issue(path, item) for path, item, _ in paths if item.get("status") == "degraded"]
+    hits = detect_blindspots(plan, params)
+    plan["blindspots"] = ready(hits)
+    single = is_true_single_stock(plan)
+    gaps.extend(
+        _issue(f"/blindspots/value/{idx}", {**hit, "reason": hit["message"]})
+        for idx, hit in enumerate(hits)
+        if hit["status"] == "unavailable"
+        and not (single and hit["reason_code"] == "not_applicable")
+    )
+    profile = build_profile(
+        plan, params, has_gaps=bool(gaps), core_metrics=[item for _, item, _ in paths]
+    )
+    plan["profile"] = profile
+    if profile["status"] == "unavailable":
+        gaps.append(_issue("/profile", profile))
+    plan["run_status"] = "partially_succeeded" if gaps else "succeeded"
+    return gaps + degraded
+
+
+def _comparison_issues(
+    comparison: dict[str, Any],
+    plans: list[dict[str, Any]],
+    quality: list[dict[str, Any]],
+) -> bool:
+    """把比较缺口写入涉及的方案的数据质量项，并返回比较是否通过。"""
+    if comparison["status"] != "ready":
+        if comparison.get("reason_code") in _OPTIONAL_SECTION_REASONS:
+            return True
+        for plan_quality in quality:
+            plan_quality["issues"].append(_issue("/comparison", comparison))
+        return False
+
+    issues_by_plan = {item["plan_id"]: item["issues"] for item in quality}
+    by_plan = {plan["plan_id"]: plan for plan in plans}
+    passes = True
+    for idx, pair in enumerate(comparison["value"]["pairs"]):
+        before_id, after_id = pair["before_plan_id"], pair["after_plan_id"]
+        before, after = (
+            {h["instrument_id"] for h in by_plan[pid]["input"]["calculation_holdings"]}
+            for pid in (before_id, after_id)
+        )
+        leaves = {
+            **{f"deltas/{key}": item for key, item in pair["deltas"].items()},
+            "marginal_impact": pair["marginal_impact"],
+            "overlap_with_new": pair["overlap_with_new"],
+        }
+        for key, item in leaves.items():
+            exempt = (
+                key == "overlap_with_new"
+                and after <= before
+                and item.get("reason_code") == "not_applicable"
+            )
+            if item["status"] == "unavailable" and not exempt:
+                passes = False
+                issue = _issue(f"/comparison/value/pairs/{idx}/{key}", item)
+                for pid in dict.fromkeys((before_id, after_id)):
+                    issues_by_plan[pid].append(issue)
+    return passes
+
+
 def _plan_disclosures(summary: dict[str, Any]) -> list[str]:
     out = []
     if summary["weight_mode"] == "equal":
@@ -285,9 +472,11 @@ def assemble(
     run_status: str,
     *,
     report_mode: Callable[[str], str],
+    admitted: set[str] | None = None,
 ) -> dict[str, Any]:
     """每个方案保留自己的状态、覆盖率和错误，失败方案不从数组消失。"""
     params = spec["params"]
+    qualitative = qualitative_enabled(params)
     meta = _meta(snapshot, spec, report_mode(snapshot["resolved_intent"]))
     if run_status in ("pending", "running"):
         return SnapshotProgress.model_validate(
@@ -314,6 +503,7 @@ def assemble(
         summary = row["input_context"]
         base = {"plan_id": row["plan_id"], "label": row["label"], "input": summary}
         facts: dict[str, Any] = row["data_quality"] or {}
+        core_issues: list[dict[str, Any]] = []
         if row["status"] == "failed" or row["payload"] is None:
             plan = _failed_plan(base, requested)
         else:
@@ -342,12 +532,15 @@ def assemble(
                 **payload,
                 **base,
                 "section_a": section_a,
-                # B/C/D 属于一期 core_diagnosis，因数据未就绪不可用，按规则降为部分成功。
                 "run_status": "partially_succeeded",
                 "error": None,
                 "blindspots": ready(_blindspots()),
                 "profile": dict(PROFILE_UNAVAILABLE),
             }
+            if qualitative:
+                core_issues = _qualitative_status(
+                    plan, params, snapshot["resolved_options"], admitted
+                )
         coverage = {"symbol_resolution": summary["resolved_weight"]}
         if facts.get("model"):
             coverage["risk_model"] = model_input_coverage(facts["model"])
@@ -357,7 +550,7 @@ def assemble(
         quality.append(
             {
                 "plan_id": row["plan_id"],
-                "issues": _plan_issues(plan, facts),
+                "issues": _plan_issues(plan, facts, qualitative=qualitative) + core_issues,
                 "coverage_summary": coverage,
                 "forced_disclosures": _plan_disclosures(summary),
             }
@@ -393,7 +586,14 @@ def assemble(
             "feature_not_available",
             "多方案自动两两比较暂未开放，请使用调仓意图对比或分别查看各方案。",
         )
-    status = "failed" if all(p["run_status"] == "failed" for p in plans) else "partially_succeeded"
+    comparison_passes = qualitative and _comparison_issues(comparison, plans, quality)
+    statuses = {plan["run_status"] for plan in plans}
+    if statuses == {"failed"}:
+        status = "failed"
+    elif statuses == {"succeeded"} and comparison_passes:
+        status = "succeeded"
+    else:
+        status = "partially_succeeded"
     return DiagnosisResult.model_validate(
         dict(
             **meta,
@@ -1104,16 +1304,14 @@ def report(
     *,
     industry_labels: dict[str, str] | None = None,
     detail: str | None = None,
+    admitted: set[str] | None = None,
 ) -> dict[str, Any]:
     """按访问时的 ``user_level`` 与可选 ``detail`` 裁剪；不省略缺失原因与声明。"""
     if result["run_status"] in ("pending", "running"):
         return result
     labels = industry_labels or {}
-    admitted = (
-        set(result["publication"]["declared_metrics"])
-        if result.get("publication") is not None
-        else None
-    )
+    if admitted is None and result.get("publication") is not None:
+        admitted = set(result["publication"]["declared_metrics"])
     sections: list[dict[str, Any]] = []
 
     def add(
@@ -1131,7 +1329,19 @@ def report(
 
     for p in result["plans"]:
         pid = p["plan_id"]
-        add(pid, "profile", "整体判断", p["profile"])
+        profile = p["profile"]
+        if profile["status"] == "ready":
+            value = profile["value"]
+            profile = ready(
+                [
+                    {"type": "text", "text": text}
+                    for text in (
+                        value["label"],
+                        *value["top_findings"],
+                    )
+                ]
+            )
+        add(pid, "profile", "整体判断", profile)
         add(
             pid,
             "instrument",

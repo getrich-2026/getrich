@@ -1,8 +1,7 @@
 """诊断提交、输入解析、计算参数解析、A 区取数计算及固定终态存储。
 
 网页 DTO 与报告由 diagnosis_presentation 组装；公式在 gr_api.diagnosis_calc（D-021）。
-计算缓存不携带请求覆盖率、方案名称或报告画像（D-018）。B/C/D、压力测试与 E 本期
-仅提供明确的不可用状态契约。
+计算缓存不携带请求覆盖率、方案名称或报告画像（D-018）。快照单独固化业务终态。
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ import hashlib
 import json
 import logging
 import re
+from copy import deepcopy
 from dataclasses import dataclass, fields
 from datetime import date, datetime
 from decimal import Decimal
@@ -56,7 +56,12 @@ from gr_api.schemas.diagnosis import (
     RecomputeRequest,
     SnapshotRequest,
 )
-from gr_api.schemas.diagnosis_response import CalculationPayload, ResolvedCalculationOptions
+from gr_api.schemas.diagnosis_response import (
+    CalculationPayload,
+    DiagnosisResult,
+    PublicationStatus,
+    ResolvedCalculationOptions,
+)
 from gr_api.services import (
     diagnosis_presentation as presentation,
     diagnosis_publication as publication,
@@ -174,6 +179,7 @@ def _calculation_hash(
     data_fingerprint: str,
     resolved_options: dict[str, Any],
     full_input_scope_hash: str | None = None,
+    publication_active: bool = False,
 ) -> str:
     """单个 plan 的计算缓存键，跨用户共享（T17）。
 
@@ -184,6 +190,7 @@ def _calculation_hash(
         _canonical_json(
             {
                 "payload_schema_version": PAYLOAD_SCHEMA_VERSION,
+                "publication_active": publication_active,
                 **(
                     {"full_input_scope_hash": full_input_scope_hash}
                     if full_input_scope_hash is not None
@@ -1961,6 +1968,7 @@ async def _ensure_run(
         data_fingerprint=data_fingerprint,
         resolved_options=options,
         full_input_scope_hash=diagnosis_scope.cache_scope(item.summary),
+        publication_active=publication.current.get() is not None,
     )
     async with db.cursor() as cur:
         await cur.execute(
@@ -2052,6 +2060,7 @@ async def _record_failed_run(
         data_fingerprint=data_fingerprint,
         resolved_options=options,
         full_input_scope_hash=diagnosis_scope.cache_scope(item.summary),
+        publication_active=publication.current.get() is not None,
     )
     async with db.cursor() as cur:
         await cur.execute(
@@ -2211,6 +2220,21 @@ async def _persist_snapshot(
                 data_fingerprint=data_fingerprint,
                 options=options,
             )
+
+    snapshot = await _load_snapshot(db, snapshot_id, user_id=user_id)
+    result, labels = await _assemble_result(db, snapshot, spec)
+    for plan in result["plans"]:
+        section = plan["section_a"]
+        if section["status"] == "ready":
+            exposure = section["value"]
+            exposure["industry_labels"] = {**labels, **exposure["industry_labels"]}
+    frozen = DiagnosisResult.model_validate(result).model_dump(mode="json")
+    async with db.cursor() as cur:
+        await cur.execute(
+            "UPDATE diag.portfolio_snapshot SET status = %s, result_payload = %s::jsonb "
+            "WHERE snapshot_id = %s",
+            (frozen["run_status"], json.dumps(frozen), snapshot_id),
+        )
 
     logger.info(
         "diagnosis snapshot created: snapshot_id=%s base=%s intent=%s plans=%d as_of=%s spec=%s",
@@ -2480,12 +2504,83 @@ def _aggregate_run_status(rows: list[dict[str, Any]]) -> str:
     return "partially_succeeded"
 
 
+async def _publication_fields(db: DictConnection, fingerprint: str) -> dict[str, Any]:
+    async with db.cursor() as cur:
+        await cur.execute(
+            "SELECT available_options FROM diag.data_version WHERE data_version_id=%s",
+            (fingerprint,),
+        )
+        row = await cur.fetchone()
+    declared = ((row["available_options"] or {}).get("publication_scope") or {}) if row else {}
+    return {
+        "scope_type": declared.get("scope_type")
+        or ("exact_portfolio" if "holdings" in declared else None),
+        "scope_id": declared.get("universe_admission_id") or declared.get("portfolio_hash"),
+        "declared_metrics": declared.get("metrics", []),
+    }
+
+
+async def _publication_state(
+    db: DictConnection,
+    fingerprint: str,
+    fields: dict[str, Any],
+) -> dict[str, Any]:
+    async with db.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT diag.publication_is_valid(%s) AS valid,
+                EXISTS(SELECT 1 FROM diag.data_publication WHERE data_version_id=%s) AS published,
+                ARRAY(SELECT reason FROM diag.data_version_invalidation WHERE data_version_id=%s
+                      ORDER BY invalidated_at, event_key) AS invalidations
+            """,
+            (fingerprint, fingerprint, fingerprint),
+        )
+        state = await cur.fetchone()
+    assert state is not None
+    return PublicationStatus.model_validate(
+        {
+            **fields,
+            "status": "available"
+            if state["valid"]
+            else ("invalidated" if state["published"] else "unpublished"),
+            "recomputable": bool(state["valid"]),
+            "invalidation_reasons": []
+            if state["valid"]
+            else (state["invalidations"] or ["input_version_unavailable"]),
+        }
+    ).model_dump(mode="json")
+
+
 async def _load_result(
     db: DictConnection, snapshot_id: UUID, *, user_id: str | None
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """组装 ``DiagnosisResult`` 并返回报告所需的行业名称标签。"""
+) -> tuple[dict[str, Any], dict[str, str], set[str] | None]:
+    """读取终态副本、兼容旧报告的行业标签，以及报告的发布准入集合。"""
     snapshot = await _load_snapshot(db, snapshot_id, user_id=user_id)
-    spec = await get_active_spec_version(db, snapshot["resolved_spec_version"])
+    frozen = snapshot.get("result_payload")
+    if frozen is None:
+        spec = await get_active_spec_version(db, snapshot["resolved_spec_version"])
+        result, labels = await _assemble_result(db, snapshot, spec)
+        return result, labels, None
+
+    result = deepcopy(frozen)
+    fields = result.get("publication")
+    if publication.enabled.get():
+        if fields is None:
+            fields = await _publication_fields(db, result["data_fingerprint"])
+        result["publication"] = await _publication_state(db, result["data_fingerprint"], fields)
+        return result, {}, None
+
+    result["publication"] = None
+    admitted = set(fields["declared_metrics"]) if fields is not None else None
+    return result, {}, admitted
+
+
+async def _assemble_result(
+    db: DictConnection,
+    snapshot: dict[str, Any],
+    spec: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """从关联 run 组装首次冻结结果，或兼容 7.5／7.6 旧快照。"""
     async with db.cursor() as cur:
         await cur.execute(
             """
@@ -2499,21 +2594,20 @@ async def _load_result(
             WHERE p.snapshot_id = %s
             ORDER BY p.plan_index, sr.created_at DESC NULLS LAST, sr.run_id DESC NULLS LAST
             """,
-            (snapshot_id,),
+            (snapshot["snapshot_id"],),
         )
         rows = list(await cur.fetchall())
+    fingerprint = snapshot["data_fingerprint"]
+    fields = await _publication_fields(db, fingerprint) if publication.enabled.get() else None
     result = presentation.assemble(
-        snapshot, spec, rows, _aggregate_run_status(rows), report_mode=_report_mode
+        snapshot,
+        spec,
+        rows,
+        _aggregate_run_status(rows),
+        report_mode=_report_mode,
+        admitted=set(fields["declared_metrics"]) if fields is not None else None,
     )
-    if publication.enabled.get():
-        async with db.cursor() as cur:
-            await cur.execute(
-                "SELECT diag.publication_is_valid(%s) AS valid, "
-                "EXISTS(SELECT 1 FROM diag.data_publication WHERE data_version_id=%s) AS published",
-                (snapshot["data_fingerprint"], snapshot["data_fingerprint"]),
-            )
-            state = await cur.fetchone()
-            assert state is not None
+    if fields is not None:
         model_facts = next(
             (
                 (r["data_quality"] or {}).get("model")
@@ -2522,40 +2616,16 @@ async def _load_result(
             ),
             None,
         )
-        async with db.cursor() as cur:
-            await cur.execute(
-                "SELECT reason FROM diag.data_version_invalidation WHERE data_version_id=%s "
-                "ORDER BY invalidated_at,event_key",
-                (snapshot["data_fingerprint"],),
-            )
-            invalidations = [r["reason"] for r in await cur.fetchall()]
-        async with db.cursor() as cur:
-            await cur.execute(
-                "SELECT available_options FROM diag.data_version WHERE data_version_id=%s",
-                (snapshot["data_fingerprint"],),
-            )
-            version_row = await cur.fetchone()
-        declared = (
-            ((version_row["available_options"] or {}).get("publication_scope") or {})
-            if version_row
-            else {}
+        result["publication"] = await _publication_state(
+            db,
+            fingerprint,
+            {
+                **fields,
+                "model_run_id": model_facts.get("run_id") if model_facts else None,
+                "calibrated": model_facts.get("calibrated") if model_facts else None,
+                "units_evidence": model_facts.get("units_evidence") if model_facts else None,
+            },
         )
-        result["publication"] = {
-            "scope_type": declared.get("scope_type")
-            or ("exact_portfolio" if "holdings" in declared else None),
-            "scope_id": declared.get("universe_admission_id") or declared.get("portfolio_hash"),
-            "declared_metrics": declared.get("metrics", []),
-            "status": "available"
-            if state["valid"]
-            else ("invalidated" if state["published"] else "unpublished"),
-            "recomputable": bool(state["valid"]),
-            "invalidation_reasons": []
-            if state["valid"]
-            else (invalidations or ["input_version_unavailable"]),
-            "model_run_id": model_facts.get("run_id") if model_facts else None,
-            "calibrated": model_facts.get("calibrated") if model_facts else None,
-            "units_evidence": model_facts.get("units_evidence") if model_facts else None,
-        }
         if model_facts and model_facts.get("calibrated") is False and "disclosures" in result:
             admitted_scope = result["publication"]["scope_type"]
             boundary = (
@@ -2600,7 +2670,7 @@ async def get_result(
     db: DictConnection, snapshot_id: UUID, *, user_id: str | None
 ) -> dict[str, Any]:
     """``GET /snapshots/{id}/result``：组装全量 ``DiagnosisResult`` 或进度。"""
-    result, _ = await _load_result(db, snapshot_id, user_id=user_id)
+    result, _, _ = await _load_result(db, snapshot_id, user_id=user_id)
     return result
 
 
@@ -2623,9 +2693,9 @@ async def get_report(
     detail: str | None = None,
 ) -> dict[str, Any]:
     """只读取已固定的终态，渲染偏好不进入计算或缓存。"""
-    result, labels = await _load_result(db, snapshot_id, user_id=user_id)
+    result, labels, admitted = await _load_result(db, snapshot_id, user_id=user_id)
     return presentation.report(
-        result, user_level or "retail", industry_labels=labels, detail=detail
+        result, user_level or "retail", industry_labels=labels, detail=detail, admitted=admitted
     )
 
 

@@ -527,3 +527,21 @@ PG_DB=getrich_v2 uv run python -m gr_api.replay_cli \
   - 仅查询 `meta.instruments` 中诊断一期在市沪深 A 股个股（`asset='stock'`、`exchange IN ('XSHG','XSHE')`、`status='active'`、排除 B 股、已退市及北交所）。
   - 排序优先级：`0` 代码精确匹配 → `1` 代码前缀匹配 → `2` 名称前缀匹配 → `3` 代码或名称子串模糊匹配；同级按 `symbol ASC` 稳定排序。
 - **返回结构**（标准信封 `data.items[]`，响应头含 `Cache-Control: private, no-store` 与 4 项安全头）：每项含 `instrument_id`、`symbol`、`code`、`name`、`exchange`（`XSHG` / `XSHE`）。
+
+## 子批 3a · 064 切换窗口
+
+停止旧 API 诊断写入，运行 `uv run gr-db migrate --target pg`，再启动新 API。
+需为 `diagnosis_run.status` 扩宽预留 `ACCESS EXCLUSIVE` 锁。064 默认退役 V1、激活
+`v2-full-20261201`，保留已激活的定制或更新口径。用 `/spec-versions/current` 核对。
+
+上文 C 区未开放的状态说明适用于 V1，其已完成方案为 `partially_succeeded`。
+V2 的适用指标与定性分析均通过时为
+`succeeded`（含 `degraded`），有缺口为 `partially_succeeded`。计算失败为 `failed`。
+全失败的快照为 `failed`，V2 全成功且适用比较通过时为 `succeeded`，其余部分成功。
+已绑定基准时检查逐股 Beta 和相关性。缺口见 `/data-quality` 的 `paths`。
+有 `replay_start` 时检查 C 区核心指标及存在时的同期对照。统计窗越过回放截断导致
+核心指标不可用时为部分成功，统计窗完整时仍可出数。没有建仓起点时，C 区以 `not_applicable` 或
+`feature_not_available` 豁免。
+
+新快照同事务固化结果。读取时动态刷新发布状态，关发布后报告仍按冻结的准入范围裁剪。
+`result_payload IS NULL` 的快照继续按绑定口径组装 7.5／7.6 载体。

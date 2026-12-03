@@ -1,7 +1,7 @@
 # GetRich 当前状态
 
 读者：接续任务的 Claude／Codex／Antigravity；维护者也可用它快速定位当前状态。
-最后整理：**2026-11-26**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
+最后整理：**2026-12-03**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
 
 ## 开始任务
 
@@ -11,9 +11,13 @@
 
 ---
 
-## 当前状态与 V2 进展（2026-11-26，Asia/Shanghai）
+## 当前状态与 V2 进展（2026-12-03，Asia/Shanghai）
 
-- **V1 封版与线上稳定运行（`v1.0.0`）**：双仓已打不可变标签 **`v1.0.0`**（`getrich@944a192`、`getrich-design@7f57244`）；云端 `/srv/getrich/current/{app,etl}` 运行隔离副本，运维脚本收口至 `/srv/getrich/ops/`（`deploy-release.sh`、`getrich-api.service`、`run-v1-daily.py`、`run-backup.py`、`run-health.py`），配置拆分为 `api-prod.env`（`APP_ENV=staging`、`STRICT_MODE=true`、`GETRICH_DIAG_PUBLICATIONS_ENABLED=true`、`GETRICH_V1_DIAGNOSIS_ONLY=true`、`GETRICH_ALLOW_MOCK_AUTH=false`）与 `data-prod.env`。晨间 T+1 定时器自动推进最新有效发布（2026-11-25 晨间已推进至 `diag-v3-20261123-daily-ce27ffc2663dd823`，5,224 只沪深 A 股、14 组成 `dirty=false`、`calibrated=false`），滚动逻辑备份与巡检均全绿。**运维提醒**：米筐授权剩余约 14～15 天，须到期前续期。
+- **V2.0 分批推进（`dev`）**：
+  - **子批 1 已提交（`82438dc`）**：`063_diag_replay_universe.sql` 全市场回放封存 DDL + DS06/DS07/DS08 原件采集与入库基建，宿主 PG 18.6 隔离验证 91/91 通过。
+  - **子批 2 已提交（`d7b6abc`）**：`diagnosis-daily` 自动封存发布 `pa12-universe-v2`、阶段 B 冻结隔离防 TOCTOU、全仓统一锁顺序 `7342061105 -> ops.table_ownership`、`gr-api` v1/v2 回放与基准读端校验，宿主 PG 18.6 集成测试 40/40 通过，5,300 标的封存总耗时 326.36 ms。
+  - **子批 3a 已实现并完成宿主 PG 18.6 验收（待提交）**：`064_diag_v2_finalization.sql`（`diag.portfolio_snapshot.{status, result_payload}`、`diag.diagnosis_run.status VARCHAR(24)`、`v1-model-20261031 -> v2-full-20261201` 原子状态机与 M11 阈值）、`diagnosis_calc/{blindspots,profile}.py` 纯计算（D-021）、v2 `run_status` 真实聚合与完整终态同事务固化/冻结读回（动态刷新 `publication`、存量 `result_payload IS NULL` 回退 `7.5/7.6`）。下一批为 **3b**（私密 `InstrumentFactsBlock`、分享投影全面加固、`GET /v1/diagnosis/snapshots`、`DELETE /v1/diagnosis/share/{token}`）与 **子批 4**（I09 压测与 V1→V2 克隆演练）。
+- **V1 封版与线上稳定运行（`v1.0.0`）**：双仓已打不可变标签 **`v1.0.0`**（`getrich@944a192`、`getrich-design@7f57244`）；云端 `/srv/getrich/current/{app,etl}` 运行隔离副本，运维脚本收口至 `/srv/getrich/ops/`（`deploy-release.sh`、`getrich-api.service`、`run-v1-daily.py`、`run-backup.py`、`run-health.py`），配置拆分为 `api-prod.env`（`APP_ENV=staging`、`STRICT_MODE=true`、`GETRICH_DIAG_PUBLICATIONS_ENABLED=true`、`GETRICH_V1_DIAGNOSIS_ONLY=true`、`GETRICH_ALLOW_MOCK_AUTH=false`）与 `data-prod.env`。晨间 T+1 定时器自动推进最新有效发布（2026-11-25 晨间已推进至 `diag-v3-20261123-daily-ce27ffc2663dd823`，5,224 只沪深 A 股、14 组成 `dirty=false`、`calibrated=false`），滚动逻辑备份与巡检均全绿。**运维提醒**：米筐授权到期自动续期。
 - **V2 研发进展（`dev`，批次 2A + 2B + 深化批次 A/B2/B3 + C0 补测）**：
   - **本机数据库重命名**：本机 Docker PG 18 已将 `getrich_v2` 重命名为 `getrich`（63/63 迁移，隔离发布 `local-v4-bench-47202035a07c95f3`），保留 `getrich_v1`（57/57 迁移）；本地 V2 API 运行在 `127.0.0.1:8002`（指向 `getrich`），V1 API 运行在 `127.0.0.1:8001`（指向 `getrich_v1`）。
   - **批次 A 已提交（`1bb5170`）**：交付 `holding_risk.py`、`GET /report?detail=holdings`、`HoldingsReport.tsx` 与分享双层白名单；修复独立审核四项高优问题（截断分享原因按 `reason_code` 脱敏防 `instrument_id` 外泄、重复持仓 `[155×3 vs 1071]` 与 `normalize_plan` 逐行顺序对齐、强制 `declared_metrics`/`model_coverage`/`|sum(risk_share)-1|<=1e-4` 守恒核验、表头精确区分负差值与负风险贡献），首版收起无差异“标准/专业”切换按钮。
@@ -38,9 +42,10 @@
 
 ---
 
-## 最近验证边界（2026-11-25，macOS / Python 3.12）
+## 最近验证边界（2026-12-03，macOS / Python 3.12 / PG 18.6）
 
-- **V2 回归全量基线**：离线全仓 `uv run --frozen --no-sync pytest -m 'not live_sdk' -n 4 --dist loadgroup -q` 4,504+ 通过（详细上轮 4,498 离线 + 222 隔离 PG 逐节点覆盖见仓外 `/Volumes/myssd/data/getrich-validation/v2-regression-20261125/acceptance.md`）；审核修复补跑 Docker PG 18 集成测试 167/167 通过（含 `test_ownership_pg.py` 4 项），沪深三股 1,503 条真实样本归一化及 V2 253 点只读回放与 3 条全收益基准 Beta 复算均通过。
+- **V2 子批 3a 基线（2026-12-03）**：`lint_migrations.py --comments` 与直接调用 `comment_violations([064])` 通过；`ruff check`、`ruff format --check`、`CI=true basedpyright` 0 errors；全仓离线 `pytest -m 'not live_sdk'` 4,713 passed / 0 failed；宿主 PG 18.6 隔离验证 `test_diagnosis_finalization_ddl_pg.py`（13/13，含 `000..064` 全新/增量/原始 SQL 二次重放/5 态矩阵/数据字典 `findings`）+ `test_diagnosis_pg_integration.py`（15/15，含终态固化/动态失效刷新/开关切换/双连接并发）共 **28 passed, 0 failed**。
+- **V2 历史回归基线（2026-11-25 历史快照）**：离线全仓 `uv run --frozen --no-sync pytest -m 'not live_sdk' -n 4 --dist loadgroup -q` 4,504+ 通过（详细见仓外 `/Volumes/myssd/data/getrich-validation/v2-regression-20261125/acceptance.md`）；审核修复补跑 Docker PG 18 集成测试 167/167 通过。
 - **历史记录注意**：历史文档中的主机路径、服务健康、行数与测试数字均属当时快照，不代表实时状态；执行前按实际配置与活库复核。
 
 ---

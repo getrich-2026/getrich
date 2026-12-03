@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import cache
+from pathlib import Path
+from runpy import run_path
 from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -22,6 +26,7 @@ from gr_api.diagnosis_calc.exposure import (
     compute_exposure,
 )
 from gr_api.diagnosis_calc.history import correlation_view, historical_volatility
+from gr_api.diagnosis_calc.metrics import ok, unavailable
 from gr_api.diagnosis_calc.sections import risk_section, structure_section
 from gr_api.diagnosis_calc.weights import WEIGHT_UNITS, InputRow, normalize_plan
 from gr_api.routers.diagnosis import _stream_sections, router
@@ -30,6 +35,7 @@ from gr_api.schemas.diagnosis_response import (
     CalculationPayload,
     CorrelationMatrix,
     CovarianceSpec,
+    DataQualityResponse,
     DiagnosisResult,
     ExposureMetrics,
     InstrumentFacts,
@@ -37,8 +43,10 @@ from gr_api.schemas.diagnosis_response import (
     ReplaySeries,
     ReportResponse,
     SectionResult,
+    SharedReportResponse,
 )
 from gr_api.services import diagnosis as svc, diagnosis_presentation as view
+from gr_db import POSTGRES_DDL_DIR
 from pydantic import FiniteFloat, ValidationError
 
 
@@ -649,7 +657,13 @@ async def test_loaded_snapshot_disclosures_match_result_report_and_quality(monke
     monkeypatch.setattr(
         svc,
         "_load_snapshot",
-        AsyncMock(return_value={"resolved_spec_version": "spec", "data_fingerprint": "version"}),
+        AsyncMock(
+            return_value={
+                "snapshot_id": uuid4(),
+                "resolved_spec_version": "spec",
+                "data_fingerprint": "version",
+            }
+        ),
     )
     monkeypatch.setattr(svc, "get_active_spec_version", AsyncMock(return_value={}))
     monkeypatch.setattr(svc.presentation, "assemble", lambda *args, **kwargs: deepcopy(assembled))
@@ -956,3 +970,213 @@ def test_public_options_projection_strips_per_stock_replay_hashes_and_scales_o1(
     replay = dict(small["replay"], version="pa12-universe-v2", coverage_start="2018-01-01")
     assert view.project_public_options({"replay": replay}, {})["replay"] == replay
     assert small["industry_schemes"] == [{"code": "sw2021", "version": None}]
+
+
+def v2_spec() -> dict[str, Any]:
+    ddl = (POSTGRES_DDL_DIR / "064_diag_v2_finalization.sql").read_text(encoding="utf-8")
+    thresholds = {
+        name: json.loads(body)
+        for name, body in re.findall(
+            r"'(blindspot_thresholds|profile_thresholds)', '(.*?)'::jsonb", ddl, re.S
+        )
+    }
+    assert len(thresholds) == 2
+    return {
+        "params": {**SPEC["params"], **thresholds, "enabled_features": ["qualitative_diagnosis"]}
+    }
+
+
+@cache
+def _model_fixture():
+    return run_path(str(Path(__file__).with_name("test_diagnosis_v2_2a.py")))["_build_plan_row"]
+
+
+def green_row(plan_id="v2", *, calibrated=True, ids=(1, 2), coverage="1") -> dict[str, Any]:
+    weight = Decimal(coverage) / len(ids)
+    unresolved = Decimal(1) - Decimal(coverage)
+    row = _model_fixture()(
+        0,
+        plan_id,
+        "用户私密标签",
+        [(iid, weight) for iid in ids],
+        calibrated=calibrated is True,
+        unresolved_symbol=("UNKNOWN", unresolved) if unresolved else None,
+    )
+    risk = row["payload"]["section_b"]["value"]
+    risk["calibrated"] = calibrated
+    for item in risk["instrument_betas"]["value"]:
+        item["historical_volatility"] = ok(0.1)
+    return row
+
+
+def v2_result(rows, *, spec=None, options=None, intent="single_portfolio", admitted=None):
+    snapshot = fixture_snapshot()
+    snapshot.update(
+        resolved_spec_version="v2-full-20261201",
+        resolved_intent=intent,
+        resolved_options={**OPTIONS, **(options or {})},
+    )
+    return view.assemble(
+        snapshot,
+        spec or v2_spec(),
+        rows,
+        "succeeded",
+        report_mode=svc._report_mode,
+        admitted=admitted,
+    )
+
+
+@pytest.mark.parametrize(
+    ("calibrated", "expected"),
+    [(True, ("complete", "high")), (False, ("degraded", "medium")), (None, ("degraded", "medium"))],
+)
+def test_v2_green_terminal_is_succeeded(calibrated, expected):
+    result = v2_result([green_row(calibrated=calibrated)])
+    plan = result["plans"][0]
+    assert result["run_status"] == plan["run_status"] == "succeeded"
+    profile = plan["profile"]["value"]
+    assert (profile["data_status"], profile["confidence"]) == expected
+
+
+@pytest.mark.parametrize("leaf", ["beta", "benchmark_correlation", "historical_volatility"])
+@pytest.mark.parametrize("bound", [True, False])
+def test_v2_per_instrument_beta_applicability(leaf, bound):
+    row = green_row()
+    items = row["payload"]["section_b"]["value"]["instrument_betas"]["value"]
+    for item in items:
+        item.update(beta=ok(0.2), benchmark_correlation=ok(0.1))
+    items[0][leaf] = unavailable(
+        reason_code="history_insufficient"
+        if bound or leaf == "historical_volatility"
+        else "benchmark_missing",
+        reason="缺样本。",
+    )
+    result = v2_result([row], options={"benchmark_instrument_id": 9 if bound else None})
+    required = bound or leaf == "historical_volatility"
+    status = "partially_succeeded" if required else "succeeded"
+    assert result["plans"][0]["run_status"] == status
+    quality = DataQualityResponse.model_validate(view.data_quality(result))
+    path = f"/section_b/value/instrument_betas/value/0/{leaf}"
+    issues = quality.data_quality.plans[0].issues
+    assert any(path in issue.paths for issue in issues) is required
+
+
+@pytest.mark.parametrize("admitted", [None, {"volatility"}, {"volatility", "annual_variance"}])
+def test_v2_model_metric_admission(admitted):
+    row = green_row()
+    row["payload"]["section_b"]["value"]["annual_variance"] = None
+    result = v2_result([row], admitted=admitted)
+    assert result["run_status"] == (
+        "succeeded" if admitted == {"volatility"} else "partially_succeeded"
+    )
+
+
+@pytest.mark.parametrize(
+    ("leaf", "code", "new_holdings"),
+    [
+        (None, None, False),
+        ("deltas/hhi", "history_insufficient", False),
+        ("marginal_impact", "not_applicable", False),
+        ("overlap_with_new", "data_not_validated", False),
+        ("overlap_with_new", "not_applicable", True),
+    ],
+)
+def test_v2_comparison_uses_real_leaves(monkeypatch, leaf, code, new_holdings):
+    original = view.compute_rebalance_comparison
+
+    def compare(*args, **kwargs):
+        pair = original(*args, **kwargs)
+        if leaf:
+            target, key = (pair["deltas"], "hhi") if leaf == "deltas/hhi" else (pair, leaf)
+            target[key] = view.unavailable(code, "缺少比较数据。")
+        return pair
+
+    monkeypatch.setattr(view, "compute_rebalance_comparison", compare)
+    rows = [green_row("before"), green_row("after", ids=(1, 2, 3) if new_holdings else (1, 2))]
+    result = v2_result(rows, intent="rebalance_holding")
+    assert [plan["run_status"] for plan in result["plans"]] == ["succeeded", "succeeded"]
+    assert result["run_status"] == ("partially_succeeded" if leaf else "succeeded")
+    quality = DataQualityResponse.model_validate(view.data_quality(result))
+    if leaf:
+        assert all(
+            any(f"/comparison/value/pairs/0/{leaf}" in issue.paths for issue in plan.issues)
+            for plan in quality.data_quality.plans
+        )
+    else:
+        (pair,) = result["comparison"]["value"]["pairs"]
+        assert pair["overlap_with_new"]["reason_code"] == "not_applicable"
+
+
+@pytest.mark.parametrize(
+    ("coverage", "model_missing", "expected_a"),
+    [
+        ("0.79", False, "unavailable"),
+        ("0.80", False, "degraded"),
+        ("0.95", False, "ok"),
+        ("0.98", True, "ok"),
+    ],
+)
+def test_v2_coverage_keeps_model_and_exposure_independent(coverage, model_missing, expected_a):
+    row = green_row(coverage=coverage)
+    if model_missing:
+        row["data_quality"]["model"].update(missing=[2], coverage=0.49)
+        risk = row["payload"]["section_b"]["value"]
+        risk["l4_largest_source"] = unavailable(
+            reason_code="coverage_below_threshold", reason="缺模型。"
+        )
+    plan = v2_result([row])["plans"][0]
+    assert plan["section_a"]["value"]["topn"]["status"] == expected_a
+    hits = {hit["detector"]: hit for hit in plan["blindspots"]["value"]}
+    assert (hits["concentration"]["status"] == "unavailable") is (expected_a == "unavailable")
+    assert hits["style_bet"]["status"] == "unavailable"
+    assert (hits["pseudo_diversification"]["status"] == "unavailable") is (
+        expected_a == "unavailable" or model_missing
+    )
+    profile = plan["profile"]["value"]
+    assert (profile["data_status"], profile["confidence"]) == ("partial", "low")
+
+
+def test_v2_report_and_public_share_drop_section_e_sentinels(api_client, monkeypatch):
+    row = green_row(calibrated=False)
+    plan_input = row["input_context"]
+    original_id = plan_input["calculation_holdings"][0]["instrument_id"]
+    for holding in [*plan_input["holdings"], *plan_input["calculation_holdings"]]:
+        if holding["instrument_id"] == original_id:
+            holding["instrument_id"] = 99887766
+    # 精确权重只进入私有回显。
+    for holding, weight in zip(
+        plan_input["calculation_holdings"], (0.55331987, 0.44668013), strict=True
+    ):
+        holding.update(input_share=weight, calculation_weight=weight)
+    structure = row["payload"]["section_d"]["value"]
+    structure["avg_pairwise_correlation"]["by_method"]["forward"] = unavailable(
+        reason_code="zero_variance", reason="私密原因_99887766"
+    )
+    result = v2_result([row])
+    assert result["plans"][0]["blindspots"]["value"][2]["reason_code"] == "zero_variance"
+
+    async def get_report(*args, **kwargs):
+        return view.report(
+            result, kwargs.get("user_level") or "retail", detail=kwargs.get("detail")
+        )
+
+    monkeypatch.setattr(svc, "get_report", get_report)
+    monkeypatch.setattr(svc, "get_shared_report", get_report)
+    client, _ = api_client
+    for level in ("retail", "pro"):
+        response = client.get(
+            f"/v1/diagnosis/snapshots/{result['snapshot_id']}/report",
+            params={"detail": "holdings", "user_level": level},
+        )
+        assert response.status_code == 200
+        report = ReportResponse.model_validate(response.json()["data"])
+        assert report.user_level == level
+    response = client.get("/v1/diagnosis/share/fixture-token/report")
+    assert response.status_code == 200
+    share = SharedReportResponse.model_validate(response.json()["data"])
+    selected = [s for s in share.sections if s.title in ("整体判断", "盲点检查")]
+    assert len(selected) == 2 and all(s.content.root.status == "ready" for s in selected)
+    plan = result["plans"][0]
+    for part in (plan["blindspots"], plan["profile"], selected):
+        secrets = ("600036.SH", "招商银行", "99887766", "0.55331987", "用户私密标签", "私密原因")
+        assert all(secret not in str(part) for secret in secrets)
