@@ -1,0 +1,139 @@
+# 多用户持仓诊断 V2.0 发布切换指南
+
+面向执行与复核多用户持仓诊断 V1（`v1.0.0`，57 迁移、`diag-publication-v3`）向 V2.0（`v2.0.0`，65 迁移、`diag-publication-v4` + 全市场回放封存 `pa12-universe-v2`）升级切换的运维与开发维护者。状态：**现行发布切换指南**（2026-12-03 已在宿主机 PostgreSQL 18.6 + TimescaleDB 2.30.1 完成 57→65 增量迁移、存量 V1 兼容、连续 2 日 `v4` 日更、I09 5×100 压测及 TimescaleDB 备份回滚全链路隔离演练；云端生产库尚未执行切换）。
+
+共享的 `/srv/getrich` 目录布局、`app`/`etl` 构建差异、最小权限环境拆分（`api-prod.env` / `data-prod.env`）、晨间 T+1 定时窗口与反向代理加固见 [V1 发布切换指南](v1-release-cutover.md)；V2 全部接口契约见 [持仓诊断 API 调用指南](diagnosis-api.md)。真实域名、公网 IP、密钥与供应商凭证仅在仓外维护，严禁写入仓库（见 [D-019](../../.agents/brain/DECISIONS.md#d-019)）。
+
+---
+
+## 1. 升级前红线预检与全库备份
+
+在云端生产库应用 V2 迁移前，逐项核实以下前置条件（任一项不满足立即停止）：
+
+1. **V1 基线一致**：`ops.schema_migrations` 恰好为 **57 条**（`000`～`056_diag_enhanced_metrics.sql`），最新 `diag.data_publication` 为有效 `diag-publication-v3`。
+2. **强制全库逻辑备份与可读校验**：停止新写入窗口前，先通过 `/srv/getrich/ops/run-backup.py`（或手工 `pg_dump -Fc`）产出升级前快照，并验证 `pg_restore --list <v1-pre-upgrade.dump>` 返回完整目录且 SHA-256 已落盘。**禁止省略此步**：迁移 `062` 会删除旧占位表，`064` 会将默认口径切至 `v2-full-20261201`，生产升级失败时的回退依赖此逻辑备份。
+3. **单表单一来源归属核验**：检查 `ops.table_ownership`。V2 的全市场分红表 `finance.dividend` 与 `finance.dividend_coverage` 为 `ricequant` 单一归属（见 [D-012](../../.agents/brain/DECISIONS.md#d-012)）；若生产库存在历史 `tushare` 对这两张表的占位登记，迁移后首次 `v4` 日更前须先执行 `gr-data own release` 清理冲突归属。
+4. **凭证与磁盘余量**：确认 `data-prod.env` 中的 `RICEQUANT_API_KEY` 与 `TUSHARE_TOKEN` 有效（米筐授权到期自动续期），且宿主机与 `/srv/getrich/state/raw_parquet` 具备首次全市场 DS06/DS07/DS08 原件与回放封存所需空间。
+5. **发布范围边界**：主前端 `apps/web` 与回测前端 `apps/backtest-web` 继续独立发布；后端维持 `GETRICH_V1_DIAGNOSIS_ONLY=true`（仅暴露 `/v1/auth`、`/v1/user`、`/v1/diagnosis`、`/health`、`/metrics`）直至其他业务模块另行验收解冻。
+
+---
+
+## 2. 数据库增量迁移（`057`～`064`）
+
+先在维护窗口停止 `getrich-api.service` 与 `getrich-v1-daily.timer`，防止切换期间出现并发写入或老版本应用读写新 schema。随后在 V2 的 `etl` 目录执行迁移：
+
+```bash
+# 1. 预检将要应用的 8 条增量迁移（不写库）
+/srv/getrich/releases/<v2_id>/etl/.venv/bin/gr-db migrate --target pg --dry-run
+
+# 2. 应用 057..064（幂等，自动写入 ops.schema_migrations）
+/srv/getrich/releases/<v2_id>/etl/.venv/bin/gr-db migrate --target pg
+```
+
+本次增量迁移清单（8 条，完成后总计 **65 条**）：
+
+| 迁移文件 | 变更要点 |
+|---|---|
+| `057_diag_v4_model_metrics.sql` | 扩展 `diag-publication-v4` 与 12 项模型指标白名单（L4、16 维风格暴露、模型相关性） |
+| `058_total_return_benchmark.sql` | 新增 DS08 指数全收益日线表 `market.index_total_return_1d` |
+| `059_replay_actions.sql` | 新增 DS06 实施分红 `finance.dividend` 与 DS07 退市表 `market.stock_delisting` |
+| `060_dividend_coverage.sql` | 新增分红全历史覆盖账本 `finance.dividend_coverage` |
+| `061_version_replay_actions.sql` | 回放输入版本化与覆盖范围约束 |
+| `062_drop_legacy_tables.sql` | 清理 `007_insight` 遗留表/视图、`ops.{users,api_keys}`、`app.signal_batches` 与空连续聚合 |
+| `063_diag_replay_universe.sql` | 新增全市场回放封存表 `diag.replay_universe_manifest`、`diag.replay_universe_member`、`diag.benchmark_version_binding` 与校验函数 |
+| `064_diag_v2_finalization.sql` | 新增 `diag.portfolio_snapshot.{status, result_payload}`、扩展 `diag.diagnosis_run.status` 为 `VARCHAR(24)`、原子切换活跃口径 `v1-model-20261031 -> v2-full-20261201`（含 M11 阈值参数） |
+
+迁移完成后执行只读核验：
+
+```sql
+SELECT count(*), max(file_name) FROM ops.schema_migrations;
+-- 预期：65 | 064_diag_v2_finalization.sql
+
+SELECT spec_version, is_active FROM diag.spec_version ORDER BY spec_version;
+-- 预期：v1-hist-20260901=f, v1-model-20261031=f, v2-full-20261201=t
+
+SELECT count(*) AS legacy_null_snapshots
+FROM diag.portfolio_snapshot
+WHERE status IS NULL AND result_payload IS NULL;
+-- 预期：与升级前 V1 快照总数一致（存量快照保持原样，由读取层动态兼容）
+```
+
+---
+
+## 3. 日更契约切换（`v3 -> v4`）与 `/srv/getrich/ops/` 兼容性
+
+### 3.1 运行目录与环境文件兼容性
+
+- **目录构建**：沿用 V1 规则通过 `/srv/getrich/ops/deploy-release.sh` 离线构建 V2 的 `app`（`--package gr-api --no-dev --no-editable`）与 `etl`（保留 `.git` 的干净检出，`--package gr-data --package gr-db --no-dev`，**严禁 `--no-editable`**）。
+- **环境文件**：`api-prod.env` 与 `data-prod.env` **无需新增必填变量或外部密钥**；保持 `GETRICH_DIAG_PUBLICATIONS_ENABLED=true`、`STRICT_MODE=true`、`GETRICH_ALLOW_MOCK_AUTH=false`、`GETRICH_WORKER_BACKEND=inproc`。
+- **现有运维脚本兼容**：
+  - `/srv/getrich/ops/run-v1-daily.py`：沿用 `gr-data --config /srv/getrich/config/daily-native.yaml diagnosis-daily run --probe-upstream`，升级 `current/etl` 后自动切换为 `diag-publication-v4` 并默认开启全市场回放自动封存（`pa12-universe-v2`），无需改动定时参数。
+  - `/srv/getrich/ops/run-backup.py` 与 `/srv/getrich/ops/run-health.py`：保持兼容，无需改脚本逻辑（`run-health.py` 已解耦 `v1_diagnosis_only` 硬编码）。
+
+### 3.2 首次 `v4` 日更与日界行为注意
+
+1. **自动回放日界约束**：启用自动全市场回放时，`diagnosis-daily` 要求观测日 `day < today (Asia/Shanghai)`（当天 `today` 未过日界直接记 `pending_upstream` 并以退出码 `0` 返回，不触发锁停）。该约束与现有晨间 T+1 定时窗口（`09:00` / `12:30` / `14:15`）完全一致。
+2. **首次全市场回放封存耗时**：升级后首次运行 `diagnosis-daily run --probe-upstream` 会采集全市场活跃沪深 A 股的 DS06 分红全历史（`coverage_start = 2018-01-01`、`policy_version = rq-full-daily-v1`）、DS07 全历史退市表与 DS08 三只全收益基准（`H00300.CSI` / `H00905.CSI` / `H00852.CSI`），阶段 A 耗时高于 V1 日常增量（阶段 B 5,300 标的封存与核验在 PG 18.6 上约 `326 ms`）。建议在切换窗口内手工前台触发首日运行并核实 `status` 为 `valid: true` 后，再恢复 `getrich-v1-daily.timer`。
+3. **原子切换顺序**：`migrate` 完成 → 切换 `/srv/getrich/current/etl` → 前台执行首日 `diagnosis-daily run --probe-upstream` 并核验 `diagnosis-daily status` 输出最新 `diag-v4-*` 且 `valid: true` → 原子切换 `/srv/getrich/current/app` → 启动 `getrich-api.service` → 恢复 `getrich-v1-daily.timer`。
+
+---
+
+## 4. 上线深度复验清单
+
+切流后使用受控测试账号逐项核验（不以静态 `/health` 代替业务就绪）：
+
+1. **发布与选项契约**：`GET /v1/diagnosis/options` 返回 `200`、4 个安全响应头、最新 `diag-v4-*` 版本、12 项 `declared_metrics`，且 `available_options.replay.version == "pa12-universe-v2"`。
+2. **存量 V1 快照兼容**：
+   - `GET /v1/diagnosis/snapshots` 返回 `200` 与 `Cache-Control: private, no-store`，历史 V1 快照（`status IS NULL`）正确派生 `run_status` 且与 `/result` 一致；
+   - 抽样调用存量 V1 快照的 `/result` 与 `/report` 返回 `200`；
+   - 既有 V1 分享链接仍可访问 `GET /v1/diagnosis/share/{token}/report`（`200`、`Cache-Control: no-store`）。
+3. **V2 完整链路与分享边界**：
+   - 提交样本组合 `POST /v1/diagnosis/snapshots` 返回 `201`，相同 `Idempotency-Key` 重放返回 `200`；
+   - `GET /result` 返回 `spec_version = "v2-full-20261201"`、冻结终态与 `blindspots`/`profile`；
+   - `GET /report` 在各方案 `kind="instrument"` 块返回 `holdings` + `instrument_facts`；
+   - `POST /share` → 匿名访问 `GET /v1/diagnosis/share/{token}/report` 返回 `200`、`Cache-Control: no-store`，响应全文不含股票代码、名称、`instrument_id`、`instrument_facts` 或自定义方案标签；
+   - 跨用户 `DELETE /v1/diagnosis/share/{token}` 返回 `403`，归属用户 `DELETE` 返回 `200`（重复调用幂等返回首次 `revoked_at`），随后公开访问 `GET /share/{token}/report` 立即返回 `404`（`share token revoked`）。
+4. **验收清理**：停用受控测试账号并确认其 token 被 `401` 拦截。
+
+### 本机隔离演练实测参考（2026-12-03，macOS / PostgreSQL 18.6 + TimescaleDB 2.30.1）
+
+> 以下数字为本机一次性隔离库实测基线，仅作容量与延迟数量级参考，云端实际延迟以生产硬件与数据规模为准。
+
+| 演练项 | 测试条件 | 实测结果 |
+|---|---|---|
+| **I09 5 方案 × 100 标的冷启动** | 100 活跃股 × 260 日、`diag-publication-v4` + `pa12-universe-v2` + L4 风险 | `2,993.5 ms`（`201`，终态 `result_payload` ~3.0 MB） |
+| **I09 跨用户热缓存 / 幂等重放** | 同 5×100 方案不同用户 / 同 `Idempotency-Key` | 热缓存 `350.0 ms`（`201`）/ 幂等 `111.2 ms`（`200`） |
+| **I09 冻结读取与列表/撤销** | 5×100 冻结 `/result`、`/report`、`?detail=holdings`、`GET /snapshots`、公开分享、`DELETE /share` | `138.2 ms` / `170.5 ms` / `201.7 ms` / `20.5 ms` / `118.0 ms` / `10.7 ms` |
+| **全市场回放封存性能** | 5,300 活跃标的封存与只读核验 | 封存总耗时 `326.36 ms`，`verify_replay_universe_seal()` `26.19 ms` |
+| **V1→V2 克隆升级 + 2 日 `v4` 日更** | 57 迁移 V1 库 + 3 条存量快照 + 活跃分享 → 增量 `057`～`064` → 连续 2 日 `v4` 发布 | 65/65 迁移零报错；存量列表/详情/报告/分享撤销全通；2 日 `v4` 无缝推进 |
+
+---
+
+## 5. 分级回退与 TimescaleDB 恢复规程
+
+1. **L1 仅关闭诊断入口（秒级止血）**：将 `/srv/getrich/config/api-prod.env` 中的 `GETRICH_DIAG_PUBLICATIONS_ENABLED=false` 并重启 `getrich-api.service`（不影响已有日更与备份）。
+2. **L2 禁止直接用 V1 代码连接 65 迁移库**：因 `062` 已移除旧表且 `064` 已将活跃口径切为 `v2-full-20261201`，**不得**直接把 `/srv/getrich/current/{app,etl}` 指回 `v1.0.0` 并继续读写已升至 65 迁移的库；若需回退至 V1，必须走 L3 从升级前逻辑备份恢复。
+3. **L3 完整回退至升级前 V1 备份（TimescaleDB 强制规程）**：
+   - 严禁直接覆盖损坏中的生产库；先停止 `getrich-api.service` 与 `getrich-v1-daily.timer`，在同实例创建全新目标库（或重命名现库后重建 `getrich`）。
+   - **必须按 TimescaleDB 官方顺序执行 `pre_restore` → `pg_restore` → `post_restore`**（缺 `timescaledb_pre_restore()` 会触发 `ONLY option not supported on hypertable operations` 导致超表外键恢复失败；凭证通过 `PGPASSWORD` 环境变量传入，不写入命令行）：
+
+```bash
+# 1. 在新库启用扩展并进入 TimescaleDB 恢复模式
+psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> \
+  -c "CREATE EXTENSION IF NOT EXISTS timescaledb;" \
+  -c "SELECT timescaledb_pre_restore();"
+
+# 2. 还原升级前逻辑备份
+pg_restore -h 127.0.0.1 -p 5432 -U quant -d <restore_db> --no-owner \
+  /srv/getrich/state/backups/<v1-pre-upgrade.dump>
+
+# 3. 退出恢复模式并重建 TimescaleDB 内部元数据
+psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> \
+  -c "SELECT timescaledb_post_restore();"
+
+# 4. 校验 57 迁移与抽样行数
+psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> \
+  -c "SELECT count(*), max(file_name) FROM ops.schema_migrations;"
+```
+
+   - 核验 `57 | 056_diag_enhanced_metrics.sql`、最新 `diag-publication-v3` 有效且快照/行情行数吻合后，将 `/srv/getrich/current/{app,etl}` `ln -sfn` 指回 `v1.0.0` 发布目录并重启服务。

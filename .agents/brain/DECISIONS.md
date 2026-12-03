@@ -11,7 +11,7 @@
 - 架构与运行边界：[D-001](#d-001)、[D-002](#d-002)、[D-003](#d-003)、[D-004](#d-004)、[D-005](#d-005)、[D-006](#d-006)、[D-028](#d-028)、[D-032](#d-032)。
 - 接口与选股回测：[D-007](#d-007)、[D-008](#d-008)、[D-009](#d-009)。
 - 数据与因子口径：[D-010](#d-010)、[D-011](#d-011)（含原 D-016）、[D-012](#d-012)、[D-013](#d-013)（含原 D-015）、[D-014](#d-014)、[D-023](#d-023)、[D-024](#d-024)、[D-025](#d-025)、[D-026](#d-026)、[D-027](#d-027)、[D-029](#d-029)、[D-030](#d-030)、[D-031](#d-031)。
-- 持仓诊断：[D-017](#d-017)、[D-018](#d-018)、[D-021](#d-021)、[D-022](#d-022)。
+- 持仓诊断：[D-017](#d-017)、[D-018](#d-018)、[D-021](#d-021)、[D-022](#d-022)、[D-033](#d-033)。
 - 文档与材料边界：[D-019](#d-019)。
 - 安全边界：[D-020](#d-020)。
 - 已并入：[D-015](#d-015) → D-013，[D-016](#d-016) → D-011。
@@ -328,6 +328,17 @@ A–E 显式区分 ready／unavailable／failed，报告与数值基于同一组
   - `gr-data diagnosis-daily` 分两阶段：阶段 A 只读冻结基线并采集/预检（失败保旧）；阶段 B 在同一连接、外层事务与排他屏障内完成入库、基础收据、风险准入与发布（生产要求源码与 DDL 已提交；已发布且有效产物支持零写重放）。
   - 因米筐 `v2` 暴露为 **T+1 早间发布**而 API `require_freshness` 于每日 `15:00 Asia/Shanghai` 切日并要求 `lag <= 1`，线上定时日更固定在**次日早间 `<15:00`**（`09:00` 主跑、`12:30` 补跑）并搭配 `--probe-upstream`：上游未就绪记 `pending_upstream` 零写退出 `0`，不消耗批量配额或触发锁停。
   - V1 通过 `GETRICH_V1_DIAGNOSIS_ONLY=true`（默认 `false`）仅挂载 `/v1/auth`、`/v1/user`、`/v1/diagnosis`、`/health`、`/metrics`，从应用层隔离未开放模块。历史上各批验收流水见 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)。
+
+<a id="d-033"></a>
+
+### D-033 V2.0 全市场回放封存、终态冻结与私有/公开边界
+
+2026-12-03 随 GetRich V2.0（`063`～`064` 与子批 1～4）确立四项长期边界：
+
+1. **全市场回放自动封存与统一锁序（`063`）**：`diagnosis-daily` 默认自动发布全市场活跃沪深 A 股回放封存 `pa12-universe-v2`（DS06 分红归属 `ricequant` 单一来源、`coverage_start = 2018-01-01`，DS07 退市与 DS08 三只全收益基准归属 `tushare`）。阶段 B 写入在冻结副本内完成以防 TOCTOU，全仓严格遵守 `7342061105 -> ops.table_ownership` 锁顺序防止死锁；自动封存要求观测日 `day < today (Asia/Shanghai)`。
+2. **终态完整固化与发布态动态刷新（`064`）**：新快照在同事务固化 `diag.portfolio_snapshot.{status, result_payload}` 并切活 `v2-full-20261201`（含 M11 盲点与画像阈值），读取时返回冻结计算结果并仅动态刷新 `publication` 状态，保证关闭发布开关或后续日更推进后历史快照仍可读且保留原准入范围；`_calculation_hash` 显式纳入 `publication_active` 隔离发布/离线两态缓存；存量 `result_payload IS NULL` 快照保留 `7.5/7.6` 组装回退路径，不强制回填。
+3. **私有报告逐股事实与公开分享零泄露边界**：`InstrumentFactsBlock` 仅加入私有 `ReportBlock`，严禁进入 `SharedReportBlock`；公开分享继续通过 `project_shared_report()` 双层白名单剥离全部逐股代码、名称、`instrument_id`、自定义方案标签及原始上游原因，成功响应返回 `Cache-Control: no-store` 防止撤销后被缓存命中。
+4. **列表快照一致性与无屏障撤销**：`GET /v1/diagnosis/snapshots` 与 `DELETE /v1/diagnosis/share/{token}` 直接使用 `Depends(get_db)` 而非发布屏障锁（避免阻塞写锁与 RR 序列化冲突）；列表在顶层 `REPEATABLE READ READ ONLY` 事务内共享同一 MVCC 快照且不查 `requested_payload`/`result_payload`，撤销在顶层事务内 `FOR UPDATE OF t` 校验 `snapshot_user_id` 优先、`created_by` 兜底归属并幂等返回首次 `revoked_at`。
 
 ## 文档与材料边界
 

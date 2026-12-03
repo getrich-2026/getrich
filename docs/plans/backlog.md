@@ -2,35 +2,34 @@
 
 面向安排工作的项目维护者。本文只保留未关闭、可落实的实现缺口与待定口径，不是已批准的实施计划，不授权变更 API、schema、依赖或工作库。
 
-基线核对：**2026-11-25**（云端 `/srv/getrich` 已完成 V1 准生产环境切换、`ops/` 长期运维脚本收口与旧冻结目录清理；已完成项均从本表移除）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md)。
+基线核对：**2026-12-03**（V2.0 持仓诊断后端与数据管道子批 1～4 已在 `dev` 全部落地并通过宿主机 PG 18.6 全链路验收，已完成项均从本表移除；云端 `/srv/getrich` 保持 V1 `v1.0.0` 原封不动，待授权后按切换指南执行升级）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md) 与 [V2 发布切换指南](../guides/v2-release-cutover.md)。
 
 ---
 
-## 1. V1 线上运行期持续关注项（`/srv/getrich`）
+## 1. 线上运行期持续关注项（`/srv/getrich`）
 
-V1 后端代码、晨间 T+1 日更调度（`09:00/12:30/14:15`）、长期逻辑备份（`run-backup.py`）、全面健康巡检（`run-health.py`）与 Nginx 公网反向代理均已上线验收通过；当前仅保留以下运行期跟进项：
+V1 后端代码、晨间 T+1 日更调度（`09:00/12:30/14:15`）、长期逻辑备份（`run-backup.py`）、全面健康巡检（`run-health.py`）与 Nginx 公网反向代理均已上线稳定运行；当前保留以下运行期跟进项：
 
 | 待跟进项 | 完成条件与验收门禁 |
 | --- | --- |
-| **米筐授权续期与异机备份定期拉回** | 米筐 `rqdatac` 授权剩余有效期约 17 天（低于 30 天预警线），须在到期前完成续期；云端 `/srv/getrich/state/backups/` 的最新滚动 `.dump` 需定期拉回异机留存独立副本。 |
+| **云端 V1→V2 授权切换与异机备份拉回** | V2.0 代码、65 条迁移与隔离克隆演练已就绪；待用户授权切换窗口后按 [V2 发布切换指南](../guides/v2-release-cutover.md) 备份、迁移 `057`～`064`、推进首日 `diag-publication-v4` 并切换 `current/{etl,app}`。米筐授权已确认到期自动续期；云端 `/srv/getrich/state/backups/` 最新滚动 `.dump` 需持续定期拉回异机留存独立副本。 |
 | **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前联调期为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP `:8080`；境内域名 ICP 备案完成后，按 `api.<domain>` 签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
 
 ---
 
-## 2. 持仓诊断 V2 主线与二期待决项
+## 2. 持仓诊断 V2 后续与二期待决项
 
-> **V2 当前优先主线（2026-11-24 已确认，见 [D-032](../../.agents/brain/DECISIONS.md#d-032)）**：优先推进**持仓诊断深化**——① 组合历史回放与个股／组合 Beta（DS06～DS08）；② L4 风险源分解（含风格暴露／模型相关性复核）；③ 调仓前后显式对比。其余项按 V1 用户反馈与阶段排期跟进。
+> **V2.0 后端一期全量已收敛（2026-12-03）**：`057`～`064`（12 项模型指标、L4 风险分解、DS06/DS07/DS08 全市场回放自动封存 `pa12-universe-v2`、PA-11 Beta、PA-12 组合回放与三只全收益基准、调仓客观对比、M11 定性画像与盲点检查、完整终态冻结、私有 `/report` `InstrumentFactsBlock`、分享边界全面加固、`GET /v1/diagnosis/snapshots`、`DELETE /v1/diagnosis/share/{token}`）均已合入 `dev` 并通过宿主机 PG 18.6 与 Astra 复审。以下为 V2.0 显式延后或跨阶段事项：
 
 范围对照设计仓 [范围决策](../../../getrich-design/governance/scope.md)、[表与接口设计](../../../getrich-design/portfolio-analysis/持仓诊断_表与接口设计.md) 与 [一期数据集清单](../../../getrich-design/data-platform/portfolio-diagnosis-phase1-datasets.md)。
 
 | 未关闭问题 | 下一步与完成条件 |
 | --- | --- |
-| **V2 批次 2A/2B 云端升级与发布准入** | 批次 2A（`057`、`diag-publication-v4` 12 项模型指标、L4 预检与调仓客观对比）与批次 2B（`058`～`061` DS06/07/08 表、个股/组合 Beta 与组合回放、`PAYLOAD_SCHEMA_VERSION=7.5`）及回归修复（`fc8a303`、`062` 旧表清理）均已合入 `dev` 并完成隔离库验收。剩余工作：待授权后在云端按控升级 `diag-publication-v4`；扩大 2B 股票覆盖前，须为新增标的核验分红全历史、停复牌与开盘限价证据、退市观察并按发布版本固化（可靠退市终值仍缺来源，当前在受影响日截断）。本地测试命令见[诊断指南](../guides/diagnosis-api.md#本地-v2-批次-2b-开发验证)。 |
 | **米筐 P6 全区间校准（`calibrated=true`）待供应商约定** | 11,633 个模型日五表扫描已完成只读终验，但前日暴露 + 超额收益代理在历史个股日仍有未解残差（见历史归档 P6 记录）。须取得米筐关于暴露时点、复权与无风险利率的书面约定后再评定 `calibrated=true` 范围；在此之前全部保持 `calibrated=false`（`degraded / not_calibrated`）。 |
-| **`/report` 缺个股估值展示卡片** | `/result` 的 `instrument_facts` 已逐股返回总市值、PB、估值日期与年度 ROE，但设计稿 §7.3.4 尚未定义对应文字报告块类型，`/report` 暂不输出；需先补设计块定义再实现。 |
-| **主前端 `apps/web` 解冻与 `v3`/`v4` 契约对齐** | `apps/web` 在 V1 冻结不部署；解冻前须补齐 `PortfolioDiagnosisPage.tsx` 对 `v3`/`v4` 风险指标、调仓对比及行业/市值/PB/ROE/相关性区块的展示、移除过时的“匿名模式”提示（现已强制登录 `401`）。 |
-| **数据库维护边界与历史 PIT** | TimescaleDB 受保护表的 `DROP` / `drop_chunks` / retention 策略、诊断只读专用 DB 角色、通用全量代际发布以及历史任意交易日 PIT 诊断仍待后续阶段单独设计审阅。 |
-| **V2：定性画像/盲点阈值、调仓意图核对与权重建议** | `rebalance_holding` / `rebalance_amount` 客观数值对比（`deltas`、`marginal_impact`、`overlap_with_new`）已随 2A 合入 `dev`；`intent_effect_gap` 意图核对、定性画像与盲点阈值（M11）、用户记忆与行为画像、按风险偏好建议权重按后续阶段推进。 |
+| **主前端 `apps/web` 解冻与 V2 契约对齐** | `apps/web` 在 V1/V2.0 后端封版期间保持独立演进；合入发布前须补齐 `PortfolioDiagnosisPage.tsx` 对 `v4` 12 项风险指标、调仓对比、`InstrumentFactsBlock`、M11 画像/盲点、`GET /snapshots` 与 `DELETE /share/{token}` 的完整展示与交互，移除过时的“匿名模式”提示。 |
+| **基准行业主动偏离（批次 C1/C2）** | C0 补测确认 Tushare `index_weight` 仅月频（命中率 2.86%），米筐 `index_weights_ex` 属日度估算权重口径；待产品确认日权重口径与授权后再立项 C1/C2。 |
+| **快照软删、调仓意图核对与权重建议（二期）** | `DELETE /v1/diagnosis/snapshots/{id}` 软删、`intent_effect_gap` 调仓意图核对、用户记忆与行为画像、按风险偏好建议权重、可靠退市终值来源及历史任意交易日 PIT 诊断归入后续迭代。 |
+| **数据库维护边界** | TimescaleDB 受保护表的 `DROP` / `drop_chunks` / retention 策略、诊断只读专用 DB 角色与通用全量代际发布留待后续阶段单独设计审阅。 |
 
 ---
 
