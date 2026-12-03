@@ -1342,13 +1342,26 @@ def report(
                 ]
             )
         add(pid, "profile", "整体判断", profile)
-        add(
-            pid,
-            "instrument",
-            "输入持仓与解析结果",
-            ready([{"type": "holdings", "input": p["input"]}]),
-        )
         a = p["section_a"]
+        holdings = p["input"]["calculation_holdings"]
+        instrument_blocks = [{"type": "holdings", "input": p["input"]}]
+        if a["status"] == "ready":
+            facts = a["value"].get("instrument_facts", {})
+            if facts.get("status") in ("ok", "degraded"):
+                by_id = facts["value"]
+                rows = [
+                    {
+                        "instrument_id": h["instrument_id"],
+                        "symbol": h["symbol"],
+                        "name": h["name"],
+                        "facts": by_id[key],
+                    }
+                    for h in holdings
+                    if (key := str(h["instrument_id"])) in by_id
+                ]
+                if rows:
+                    instrument_blocks.append({"type": "instrument_facts", "items": rows})
+        add(pid, "instrument", "输入持仓与解析结果", ready(instrument_blocks))
         merged_labels = {
             **labels,
             **(a["value"].get("industry_labels", {}) if a["status"] == "ready" else {}),
@@ -1361,7 +1374,7 @@ def report(
             if a["status"] == "ready"
             else a,
         )
-        names = {str(h["instrument_id"]): h["name"] for h in p["input"]["calculation_holdings"]}
+        names = {str(h["instrument_id"]): h["name"] for h in holdings}
         b = p["section_b"]
         risk_content = (
             ready(_risk_blocks(b["value"], names, level, admitted)) if b["status"] == "ready" else b

@@ -13,7 +13,7 @@ from gr_api.auth import create_token
 from gr_api.config import load_api_settings
 from gr_api.deps import get_db
 from gr_api.diagnosis_calc.exposure import CalcHolding, IndustryAssignment, compute_exposure
-from gr_api.errors import Forbidden
+from gr_api.errors import Forbidden, NotFound
 from gr_api.main import create_app
 from gr_api.schemas.diagnosis_response import ExposureMetrics
 from gr_api.services import diagnosis as svc
@@ -56,9 +56,9 @@ def test_all_private_routes_require_login(client: TestClient, token: str | None)
     for path, methods in paths.items():
         if not path.startswith("/v1/diagnosis/") or path == "/v1/diagnosis/share/{token}/report":
             continue
-        concrete = path.replace("{snapshot_id}", SID)
+        concrete = path.replace("{snapshot_id}", SID).replace("{token}", "sample")
         for method, operation in methods.items():
-            if method not in ("get", "post"):
+            if method not in ("get", "post", "delete"):
                 continue
             assert "401" in operation["responses"]
             response = client.request(method, concrete, headers=headers, json={})
@@ -68,19 +68,23 @@ def test_all_private_routes_require_login(client: TestClient, token: str | None)
             assert all(header in response.headers for header in HEADERS)
 
 
-def test_public_share_does_not_require_login(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("reason", ["not found", "revoked", "expired"])
+def test_public_share_not_found_has_security_headers(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
     async def db():
         yield object()
 
     client.app.dependency_overrides[get_db] = db  # type: ignore[attr-defined]
     monkeypatch.setattr(
-        svc, "get_shared_report", AsyncMock(side_effect=Forbidden("share unavailable"))
+        svc, "get_shared_report", AsyncMock(side_effect=NotFound(f"share token {reason}"))
     )
     response = client.get("/v1/diagnosis/share/sample/report")
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "forbidden"
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert error["code"] == "not_found"
+    assert error["message"] == f"share token {reason}"
+    assert all(header in response.headers for header in HEADERS)
 
 
 def test_other_users_read_is_forbidden(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -401,6 +405,7 @@ def test_public_share_report_200_allowlist_strips_private_blocks_and_symbols(
 
     response = client.get("/v1/diagnosis/share/valid-token/report")
     assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
     assert all(header in response.headers for header in HEADERS)
     body = response.json()["data"]
     assert body["report_mode"] == "standard"

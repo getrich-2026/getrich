@@ -1,4 +1,4 @@
-"""持仓诊断路由：10 个端点（``main.py`` 里统一加 ``/v1`` 前缀）。
+"""持仓诊断路由（``main.py`` 里统一加 ``/v1`` 前缀）。
 
 契约见 ``getrich-design/portfolio-analysis/持仓诊断_表与接口设计.md`` §7.1。
 **实际路径是 ``/v1/diagnosis/...``**，不是设计文档写的 ``/api/v1/...`` ——
@@ -14,16 +14,17 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
-from gr_api.deps import get_db, request_id, require_user
+from gr_api.deps import get_db, page_dep, request_id, require_user
 from gr_api.errors import ApiError
 from gr_api.logging_middleware import get_current_request_id
+from gr_api.pagination import PageParams
 from gr_api.response import success
 from gr_api.schemas.diagnosis import (
     ApiResponse,
@@ -39,7 +40,9 @@ from gr_api.schemas.diagnosis_response import (
     PublishedOptionsResponse,
     ReportResponse,
     SharedReportResponse,
+    ShareTokenRevoked,
     SnapshotAccepted,
+    SnapshotListResponse,
     SnapshotMeta,
     SnapshotProgress,
     SpecVersionInfo,
@@ -161,6 +164,19 @@ def _idempotency_key(raw: str | None) -> str | None:
             ]
         ) from None
     return str(parsed)
+
+
+@router.get("/snapshots", response_model=ApiResponse[SnapshotListResponse])
+async def list_snapshots(
+    response: Response,
+    user_id: str = Depends(require_user),
+    page: PageParams = Depends(page_dep),
+    db: DictConnection = Depends(get_db),
+    rid: str = Depends(request_id),
+) -> dict[str, Any]:
+    """分页列出当前用户的快照元数据。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return success(await diag_svc.list_snapshots(db, user_id=user_id, page=page), rid)
 
 
 @router.post(
@@ -433,9 +449,10 @@ async def create_share(
 @router.get("/share/{token}/report", response_model=ApiResponse[SharedReportResponse])
 async def get_shared_report(
     token: str,
+    response: Response,
     db: DictConnection = Depends(get_diagnosis_db),
     rid: str = Depends(request_id),
-):
+) -> dict[str, Any]:
     """分享链接专用：只暴露渲染后报告，**不暴露 /result 全量数据**。"""
     data = await diag_svc.get_shared_report(db, token)
     if data["run_status"] in ("pending", "running"):
@@ -445,7 +462,21 @@ async def get_shared_report(
     # 分享 DTO 双层白名单投影：不带 snapshot、plan、输入持仓、逐股卡片或私有块。
     from gr_api.services import diagnosis_presentation as presentation
 
+    response.headers["Cache-Control"] = "no-store"
     return success(presentation.project_shared_report(data), rid)
+
+
+@router.delete("/share/{token}", response_model=ApiResponse[ShareTokenRevoked])
+async def revoke_share(
+    token: str,
+    response: Response,
+    user_id: str = Depends(require_user),
+    db: DictConnection = Depends(get_db),
+    rid: str = Depends(request_id),
+) -> dict[str, Any]:
+    """撤销当前用户拥有的分享 token。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return success(await diag_svc.revoke_share_token(db, token, user_id=user_id), rid)
 
 
 @router.get(

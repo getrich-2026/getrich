@@ -545,3 +545,43 @@ V2 的适用指标与定性分析均通过时为
 
 新快照同事务固化结果。读取时动态刷新发布状态，关发布后报告仍按冻结的准入范围裁剪。
 `result_payload IS NULL` 的快照继续按绑定口径组装 7.5／7.6 载体。
+
+## 子批 3b · 私有报告、历史快照与分享撤销
+
+### 私有报告的逐股事实
+
+`GET /v1/diagnosis/snapshots/{snapshot_id}/report` 的每个 `kind="instrument"` 区块
+先返回 `holdings`。持仓事实可用或降级时，随后返回 `instrument_facts`。其
+`items` 按 `input.calculation_holdings` 顺序排列，每行包含 `instrument_id`、
+`symbol`、`name` 和 `facts`。缺少事实的标的会跳过，无匹配行时省略该块。
+
+`facts` 源自快照固定的计算结果。市值 `total_mv_yi` 的单位是亿元，`pb` 为原值，
+`roe` 为小数，三项各自保留 `ok`、`degraded`、`unavailable` 状态。行业代码、
+行业名称、估值日期、ROE 年报年度与披露日期均随原值返回。
+
+### 历史快照
+
+`GET /v1/diagnosis/snapshots?page=1&page_size=20` 需登录。每页默认 20 条，
+上限 100。传入有效的 `limit` 时优先采用该值。结果只包含当前用户的快照，按
+`created_at`、`snapshot_id` 依次降序排列。响应头为 `Cache-Control: private, no-store`。
+
+`data.items` 返回快照的 ID、创建时间、数据日期、意图、报告模式、口径版本、
+数据指纹、运行状态、重算来源 `base_snapshot_id` 和 `plans`。方案按原始顺序返回，
+每项包含 `plan_id`、`label`、`holding_count`。计数以参与计算的去重正权重持仓为准。
+`data.pagination` 包含 `page`、`page_size`、`total`、`total_pages`、`has_more`。
+越界页返回空 `items` 及实际总数。参数无效返回诊断 422 错误信封。
+
+历史列表读取元数据，完整结果可通过 `/snapshots/{snapshot_id}/result` 获取。
+缺少固定状态的 V1 快照按各方案最新的 run 派生状态，普通完成仍显示为
+`partially_succeeded`。
+
+### 分享与撤销
+
+`GET /v1/diagnosis/share/{token}/report` 成功时返回 `Cache-Control: no-store`。
+公开报告保留组合级 Top1 和分布桶等统计，省略私有持仓与逐股事实。
+
+`DELETE /v1/diagnosis/share/{token}` 需登录。快照归属用户可以撤销分享。对旧的匿名
+快照，由创建该 token 的用户撤销。成功返回 200、`data.token`、`data.revoked_at`
+以及 `Cache-Control: private, no-store`。重复撤销返回同一首次撤销时间。无此 token
+返回 404，归属校验失败返回 403。撤销后重新访问公开报告返回 404，消息为
+`share token revoked`。

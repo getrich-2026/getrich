@@ -49,6 +49,7 @@ from gr_api.diagnosis_calc.weights import (
     normalize_plan,
 )
 from gr_api.errors import BadRequest, Conflict, Forbidden, NotFound
+from gr_api.pagination import PageParams, make_pagination
 from gr_api.schemas.diagnosis import (
     CalculationOptions,
     OptionWindow,
@@ -2551,6 +2552,89 @@ async def _publication_state(
     ).model_dump(mode="json")
 
 
+async def list_snapshots(db: DictConnection, *, user_id: str, page: PageParams) -> dict[str, Any]:
+    """分页读取用户快照元数据与当页方案摘要。"""
+    async with db.transaction(), db.cursor() as cur:
+        await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        await cur.execute(
+            "SELECT count(*) AS total FROM diag.portfolio_snapshot s WHERE s.user_id = %s",
+            (user_id,),
+        )
+        count = await cur.fetchone()
+        assert count is not None
+        total = count["total"]
+        pagination = make_pagination(page, total)
+        if page.offset >= total:
+            return {"items": [], "pagination": pagination}
+
+        await cur.execute(
+            """
+            SELECT s.snapshot_id, s.created_at, s.resolved_as_of_date AS as_of_date,
+                   s.resolved_intent, s.resolved_spec_version AS spec_version,
+                   s.data_fingerprint, s.base_snapshot_id, s.status
+            FROM diag.portfolio_snapshot s
+            WHERE s.user_id = %s
+            ORDER BY s.created_at DESC, s.snapshot_id DESC
+            LIMIT %s OFFSET %s
+            """,
+            (user_id, page.limit, page.offset),
+        )
+        snapshots = await cur.fetchall()
+        plans_by_snapshot: dict[UUID, list[dict[str, Any]]] = {
+            row["snapshot_id"]: [] for row in snapshots
+        }
+        if plans_by_snapshot:
+            await cur.execute(
+                """
+                SELECT snapshot_id, plan_index, plan_id, label,
+                       jsonb_array_length(resolved_holdings) AS holding_count
+                FROM diag.portfolio_plan
+                WHERE snapshot_id = ANY(%s)
+                ORDER BY snapshot_id, plan_index
+                """,
+                (list(plans_by_snapshot),),
+            )
+            for plan in await cur.fetchall():
+                plans_by_snapshot[plan["snapshot_id"]].append(
+                    {key: plan[key] for key in ("plan_id", "label", "holding_count")}
+                )
+
+        legacy_runs: dict[UUID, list[dict[str, Any]]] = {
+            row["snapshot_id"]: [] for row in snapshots if row["status"] is None
+        }
+        if legacy_runs:
+            await cur.execute(
+                """
+                SELECT DISTINCT ON (p.snapshot_id, p.plan_index) p.snapshot_id, r.status
+                FROM diag.portfolio_plan p
+                LEFT JOIN diag.snapshot_run sr
+                       ON sr.snapshot_id = p.snapshot_id AND sr.plan_index = p.plan_index
+                LEFT JOIN diag.diagnosis_run r ON r.run_id = sr.run_id
+                WHERE p.snapshot_id = ANY(%s)
+                ORDER BY p.snapshot_id, p.plan_index,
+                         sr.created_at DESC NULLS LAST, sr.run_id DESC NULLS LAST
+                """,
+                (list(legacy_runs),),
+            )
+            for run in await cur.fetchall():
+                legacy_runs[run["snapshot_id"]].append(run)
+
+    for row in snapshots:
+        snapshot_id = row["snapshot_id"]
+        status = row.pop("status")
+        if status is None:
+            status = _aggregate_run_status(legacy_runs[snapshot_id])
+            # 存量 V1 的普通完成结果沿用详情接口的部分成功状态。
+            if status == "succeeded":
+                status = "partially_succeeded"
+        row.update(
+            run_status=status,
+            report_mode=_report_mode(row["resolved_intent"]),
+            plans=plans_by_snapshot[snapshot_id],
+        )
+    return {"items": snapshots, "pagination": pagination}
+
+
 async def _load_result(
     db: DictConnection, snapshot_id: UUID, *, user_id: str | None
 ) -> tuple[dict[str, Any], dict[str, str], set[str] | None]:
@@ -2727,6 +2811,41 @@ async def create_share_token(
     if row is None:
         raise RuntimeError("share token insert returned no row")
     return {"token": row["token"], "expires_at": row["expires_at"].isoformat()}
+
+
+async def revoke_share_token(db: DictConnection, token: str, *, user_id: str) -> dict[str, str]:
+    """锁定分享凭证并校验归属，重复撤销沿用首次撤销时间。"""
+    async with db.transaction(), db.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT t.token, t.created_by, t.revoked_at, s.user_id AS snapshot_user_id
+            FROM diag.share_token t
+            JOIN diag.portfolio_snapshot s ON s.snapshot_id = t.snapshot_id
+            WHERE t.token = %s
+            FOR UPDATE OF t
+            """,
+            (token,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise NotFound("share token not found")
+        owner = row["snapshot_user_id"]
+        if owner is None:
+            owner = row["created_by"]
+        if owner is None or str(owner) != user_id:
+            raise Forbidden("share token belongs to another user")
+        if row["revoked_at"] is None:
+            await cur.execute(
+                """
+                UPDATE diag.share_token SET revoked_at = now()
+                WHERE token = %s RETURNING token, revoked_at
+                """,
+                (token,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise RuntimeError("share token update returned no row")
+        return {"token": row["token"], "revoked_at": row["revoked_at"].isoformat()}
 
 
 async def get_shared_report(db: DictConnection, token: str) -> dict[str, Any]:

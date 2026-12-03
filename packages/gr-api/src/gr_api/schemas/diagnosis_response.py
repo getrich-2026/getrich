@@ -699,6 +699,43 @@ class SnapshotAccepted(SnapshotMeta):
     links: SnapshotLinks
 
 
+class PaginationMeta(ApiModel):
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+    has_more: bool
+
+
+class SnapshotPlanSummary(ApiModel):
+    plan_id: PlanId
+    label: str | None
+    holding_count: int
+
+
+class SnapshotListItem(ApiModel):
+    snapshot_id: UUID
+    created_at: AwareDatetime
+    as_of_date: date
+    resolved_intent: Intent
+    report_mode: ReportMode
+    spec_version: str
+    data_fingerprint: str
+    run_status: RunStatus
+    base_snapshot_id: UUID | None
+    plans: list[SnapshotPlanSummary]
+
+
+class SnapshotListResponse(ApiModel):
+    items: list[SnapshotListItem]
+    pagination: PaginationMeta
+
+
+class ShareTokenRevoked(ApiModel):
+    token: str
+    revoked_at: AwareDatetime
+
+
 class DataQualityResponse(SnapshotMeta):
     run_status: TerminalStatus
     data_quality: DataQualityReport
@@ -757,6 +794,18 @@ class HoldingsBlock(ApiModel):
     input: PlanInputSummary
 
 
+class InstrumentFactRow(ApiModel):
+    instrument_id: int
+    symbol: str
+    name: str
+    facts: InstrumentFacts
+
+
+class InstrumentFactsBlock(ApiModel):
+    type: Literal["instrument_facts"] = "instrument_facts"
+    items: list[InstrumentFactRow]
+
+
 class ReplayChartBlock(ApiModel):
     """PA-12 回放曲线；显示范围只影响前端可见区间，不改统计区间或建仓起点。"""
 
@@ -807,6 +856,7 @@ ReportBlock = Annotated[
     | DistributionBlock
     | CorrelationChartBlock
     | HoldingsBlock
+    | InstrumentFactsBlock
     | ReplayChartBlock
     | HoldingRiskComparisonBlock,
     Field(discriminator="type"),

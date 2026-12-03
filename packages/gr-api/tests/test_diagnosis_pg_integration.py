@@ -1209,3 +1209,218 @@ async def test_publication_concurrent_idempotency_and_atomic_assembly(
             "succeeded",
             "partially_succeeded",
         }
+
+
+def _snapshot_client(dsn: str, owner: UUID, *, publications: bool = False) -> AsyncClient:
+    app = FastAPI()
+    app.state.settings = SimpleNamespace(
+        web=SimpleNamespace(diagnosis_publications_enabled=publications)
+    )
+    app.include_router(diag_router.router, prefix="/v1")
+
+    async def connection() -> AsyncIterator[DictConnection]:
+        async with await _connect(dsn) as db:
+            yield db
+
+    async def user() -> str:
+        return str(owner)
+
+    app.dependency_overrides[get_db] = connection
+    app.dependency_overrides[require_user] = user
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+async def test_list_snapshot_metadata_paginates_only_owner_snapshots(diagnosis_db, diagnosis_dsn):
+    db, owner, other = diagnosis_db
+    single = _request("single", [HoldingItem(symbol=_SYMBOL_A)])
+    standard = single.model_copy(update={"intent": "single_portfolio"})
+    compare = SnapshotRequest(
+        intent="multi_portfolio",
+        as_of_date=_AS_OF,
+        plans=[
+            PortfolioPlan(
+                plan_id="z",
+                label="原组合",
+                holdings=[
+                    HoldingItem(symbol=symbol, weight=Decimal(weight))
+                    for symbol, weight in (
+                        (_SYMBOL_A, 40),
+                        (_SYMBOL_A, 30),
+                        (_SYMBOL_B, 20),
+                        ("GARBAGE", 10),
+                        (_BULK[0], 0),
+                    )
+                ],
+            ),
+            PortfolioPlan(plan_id="a", holdings=[HoldingItem(symbol=_SYMBOL_B)]),
+        ],
+    )
+    own = []
+    for request, user in (
+        (single, str(owner)),
+        (standard, str(owner)),
+        (compare, str(owner)),
+        (single, str(other)),
+        (single, None),
+    ):
+        snapshot, code = await svc.create_snapshot(db, request, user_id=user)
+        assert code == 201
+        if user == str(owner):
+            own.append(snapshot)
+    # 让前两名拥有完全相同的创建时间，验证 snapshot_id 作为第二排序键。
+    await db.execute(
+        "UPDATE diag.portfolio_snapshot SET created_at = %s WHERE snapshot_id = ANY(%s)",
+        (datetime(2099, 1, 5, tzinfo=_TZ), [UUID(s["snapshot_id"]) for s in own[1:]]),
+    )
+    await db.execute(
+        "UPDATE diag.portfolio_snapshot SET created_at = %s WHERE snapshot_id = %s",
+        (datetime(2099, 1, 4, tzinfo=_TZ), own[0]["snapshot_id"]),
+    )
+    await db.commit()
+
+    async with _snapshot_client(diagnosis_dsn, owner) as client:
+        path = "/v1/diagnosis/snapshots"
+        first = await client.get(path, params={"page_size": 1, "limit": 2})
+        second = await client.get(path, params={"page": 2, "page_size": 2})
+        beyond = await client.get(path, params={"page": 3, "page_size": 2})
+    assert first.status_code == second.status_code == beyond.status_code == 200
+    page1, page2, empty = [response.json()["data"] for response in (first, second, beyond)]
+    assert page1["pagination"] == {
+        "page": 1,
+        "page_size": 2,
+        "total": 3,
+        "total_pages": 2,
+        "has_more": True,
+    }
+    assert page2["pagination"] == {**page1["pagination"], "page": 2, "has_more": False}
+    assert empty == {"items": [], "pagination": {**page2["pagination"], "page": 3}}
+    items = [*page1["items"], *page2["items"]]
+    ids = [snapshot["snapshot_id"] for snapshot in own]
+    assert [item["snapshot_id"] for item in items] == [*sorted(ids[1:], reverse=True), ids[0]]
+    by_id = {item["snapshot_id"]: item for item in items}
+    assert [by_id[sid]["report_mode"] for sid in ids] == [
+        "single_instrument",
+        "standard",
+        "compare",
+    ]
+    assert by_id[ids[-1]]["plans"] == [
+        {"plan_id": "z", "label": "原组合", "holding_count": 2},
+        {"plan_id": "a", "label": None, "holding_count": 1},
+    ]
+
+
+async def test_list_legacy_snapshot_status_matches_detail(diagnosis_db, diagnosis_dsn):
+    db, owner, _ = diagnosis_db
+    expected = {}
+    for case, status in (
+        ("completed", "partially_succeeded"),
+        ("all-failed", "failed"),
+        ("retried", "failed"),
+        ("no-run", "pending"),
+        ("no-plan", "pending"),
+        ("pending", "pending"),
+        ("running", "running"),
+    ):
+        plan = PortfolioPlan(plan_id=case, holdings=[HoldingItem(symbol=_SYMBOL_A)])
+        plans = [plan]
+        if case in ("all-failed", "no-run", "running"):
+            plans.append(PortfolioPlan(plan_id="other", holdings=[HoldingItem(symbol=_SYMBOL_B)]))
+        request = SnapshotRequest(plans=plans, as_of_date=_AS_OF, spec_version="v1-model-20261031")
+        accepted, _ = await svc.create_snapshot(db, request, user_id=str(owner))
+        sid = UUID(accepted["snapshot_id"])
+        expected[str(sid)] = status
+        await db.execute(
+            "UPDATE diag.portfolio_snapshot SET status = NULL, result_payload = NULL "
+            "WHERE snapshot_id = %s",
+            (sid,),
+        )
+        new_run: UUID | None = None
+        if case in ("all-failed", "retried", "pending", "running"):
+            # 同一计划的旧成功 run 与最新 run 的时间相同，按 run_id 决定先后。
+            # 固定 UUID 兼顾跨计划关联且确保落在正常 v4 UUID 之后。
+            new_run = UUID(int=(1 << 128) - 1 - len(expected))
+            await db.execute(
+                """
+                INSERT INTO diag.diagnosis_run
+                    (run_id, calculation_hash, spec_version, data_fingerprint, status,
+                     payload_schema_version)
+                VALUES (%s, %s, 'v1-model-20261031', %s, %s, '7.6')
+                """,
+                (new_run, case, _DATA_VERSION, status),
+            )
+            await db.execute(
+                """
+                INSERT INTO diag.snapshot_run (snapshot_id, plan_index, run_id, created_at)
+                SELECT snapshot_id, plan_index, %s, created_at
+                FROM diag.snapshot_run WHERE snapshot_id = %s
+                """,
+                (new_run, sid),
+            )
+        if case == "all-failed":
+            await db.execute(
+                "DELETE FROM diag.snapshot_run WHERE snapshot_id = %s AND run_id <> %s",
+                (sid, new_run),
+            )
+        elif case in ("no-run", "running"):
+            await db.execute(
+                "DELETE FROM diag.snapshot_run WHERE snapshot_id = %s AND plan_index = 1",
+                (sid,),
+            )
+        elif case == "no-plan":
+            await db.execute("DELETE FROM diag.portfolio_plan WHERE snapshot_id = %s", (sid,))
+    await db.commit()
+
+    async with _snapshot_client(diagnosis_dsn, owner) as client:
+        response = await client.get("/v1/diagnosis/snapshots")
+        assert response.status_code == 200
+        actual = {
+            item["snapshot_id"]: item["run_status"] for item in response.json()["data"]["items"]
+        }
+        assert actual == expected
+        for sid, status in expected.items():
+            detail = await client.get(f"/v1/diagnosis/snapshots/{sid}/result")
+            assert detail.status_code == (202 if status in ("pending", "running") else 200)
+            assert detail.json()["data"]["run_status"] == status
+
+
+@pytest.mark.parametrize("publications", [False, True])
+async def test_share_revocation_commits_across_connections(
+    diagnosis_db, diagnosis_dsn, publications
+):
+    db, owner, other = diagnosis_db
+    request = _request("shared", [HoldingItem(symbol=_SYMBOL_A)])
+    snapshot, _ = await svc.create_snapshot(db, request, user_id=str(owner))
+    await db.commit()
+
+    # 每次 HTTP 请求借用新连接，避免连接内未提交的写入掩盖持久化问题。
+    async with _snapshot_client(diagnosis_dsn, owner, publications=publications) as client:
+        created = await client.post(f"/v1/diagnosis/snapshots/{snapshot['snapshot_id']}/share")
+        assert created.status_code == 201
+        token = created.json()["data"]["token"]
+        path = f"/v1/diagnosis/share/{token}"
+        report = await client.get(f"{path}/report")
+        assert report.status_code == 200
+        assert report.headers["Cache-Control"] == "no-store"
+
+        missing = await client.delete("/v1/diagnosis/share/nonexistent-token")
+        assert missing.status_code == 404
+        async with _snapshot_client(
+            diagnosis_dsn, other, publications=publications
+        ) as other_client:
+            forbidden = await other_client.delete(path)
+            assert forbidden.status_code == 403
+        # 非归属用户撤销被拒后，分享链接仍有效。
+        assert (await client.get(f"{path}/report")).status_code == 200
+
+        first, concurrent = await asyncio.gather(client.delete(path), client.delete(path))
+        repeated = await client.delete(path)
+        for response in (first, concurrent, repeated):
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "private, no-store"
+        revoked = first.json()["data"]
+        assert revoked["token"] == token
+        assert revoked == concurrent.json()["data"] == repeated.json()["data"]
+
+        report = await client.get(f"{path}/report")
+        assert report.status_code == 404
+        assert report.json()["error"]["message"] == "share token revoked"

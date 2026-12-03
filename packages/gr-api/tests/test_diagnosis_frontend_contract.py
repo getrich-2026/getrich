@@ -26,7 +26,7 @@ from gr_api.diagnosis_calc.exposure import (
     compute_exposure,
 )
 from gr_api.diagnosis_calc.history import correlation_view, historical_volatility
-from gr_api.diagnosis_calc.metrics import ok, unavailable
+from gr_api.diagnosis_calc.metrics import degraded, ok, unavailable
 from gr_api.diagnosis_calc.sections import risk_section, structure_section
 from gr_api.diagnosis_calc.weights import WEIGHT_UNITS, InputRow, normalize_plan
 from gr_api.routers.diagnosis import _stream_sections, router
@@ -424,6 +424,20 @@ def test_http_contract_links_headers_and_report(api_client) -> None:
     report = client.get(links["report"], params={"user_level": "pro"})
     assert report.status_code == 200
     assert report.json()["data"]["user_level"] == "pro"
+    instrument = next(s for s in report.json()["data"]["sections"] if s["kind"] == "instrument")
+    holdings, facts = instrument["content"]["value"]
+    assert holdings == {"type": "holdings", "input": result["plans"][0]["input"]}
+    assert facts == {
+        "type": "instrument_facts",
+        "items": [
+            {
+                "instrument_id": 1,
+                "symbol": "600000.SH",
+                "name": "浦发银行",
+                "facts": result["plans"][0]["section_a"]["value"]["instrument_facts"]["value"]["1"],
+            }
+        ],
+    }
     assert report.headers["cache-control"] == "private, no-store"
     for name in SECURITY_HEADERS:
         assert name in report.headers
@@ -1136,6 +1150,64 @@ def test_v2_coverage_keeps_model_and_exposure_independent(coverage, model_missin
     assert (profile["data_status"], profile["confidence"]) == ("partial", "low")
 
 
+def test_instrument_facts_follow_each_plans_calculation_order():
+    result = v2_result(
+        [green_row("first", ids=(1, 2, 3)), green_row("second", ids=(1,))],
+        intent="multi_portfolio",
+    )
+    plan = result["plans"][0]
+    plan["input"]["calculation_holdings"].reverse()
+    facts = plan["section_a"]["value"]["instrument_facts"]["value"]
+    facts.pop("2")
+    facts["3"] = InstrumentFacts.model_validate(
+        {
+            **facts["3"],
+            "total_mv_yi": ok(1234.5678),
+            "pb": degraded(-1.21, reason_code="data_not_validated", reason="估值日期滞后"),
+            "roe": ok(-0.03123456),
+            "roe_report_year": 2025,
+            "roe_ann_date": "2026-03-27",
+        }
+    ).model_dump(mode="json")
+    plan["section_a"]["value"]["instrument_facts"] = degraded(
+        facts, reason_code="data_not_validated", reason="个股覆盖不完整"
+    )
+    report = view.report(result)
+    ReportResponse.model_validate(report)
+    first, second = [s["content"]["value"] for s in report["sections"] if s["kind"] == "instrument"]
+    assert first[0]["type"] == second[0]["type"] == "holdings"
+    assert first[1]["type"] == second[1]["type"] == "instrument_facts"
+    assert first[1]["items"] == [
+        {**{k: h[k] for k in ("instrument_id", "symbol", "name")}, "facts": facts[key]}
+        for h, key in zip(plan["input"]["calculation_holdings"][::2], ("3", "1"), strict=True)
+    ]
+    second_facts = result["plans"][1]["section_a"]["value"]["instrument_facts"]["value"]
+    assert second[1]["items"][0]["facts"] == second_facts["1"]
+    assert len(second[1]["items"]) == 1
+
+
+@pytest.mark.parametrize("missing", ["section", "facts", "old_payload", "key", "empty"])
+def test_instrument_facts_omit_empty_block(missing):
+    result, _ = fixture_result()
+    plan = result["plans"][0]
+    gap = unavailable(reason_code="not_applicable", reason="缺少个股事实")
+    if missing == "section":
+        plan["section_a"] = gap
+    elif missing == "facts":
+        plan["section_a"]["value"]["instrument_facts"] = gap
+    elif missing == "old_payload":
+        del plan["section_a"]["value"]["instrument_facts"]
+    else:
+        facts = plan["section_a"]["value"]["instrument_facts"]["value"]
+        if missing == "key":
+            facts["999"] = facts["1"]
+        del facts["1"]
+    report = view.report(result)
+    ReportResponse.model_validate(report)
+    section = next(s for s in report["sections"] if s["kind"] == "instrument")
+    assert section["content"]["value"] == [{"type": "holdings", "input": plan["input"]}]
+
+
 def test_v2_report_and_public_share_drop_section_e_sentinels(api_client, monkeypatch):
     row = green_row(calibrated=False)
     plan_input = row["input_context"]
@@ -1152,6 +1224,9 @@ def test_v2_report_and_public_share_drop_section_e_sentinels(api_client, monkeyp
     structure["avg_pairwise_correlation"]["by_method"]["forward"] = unavailable(
         reason_code="zero_variance", reason="私密原因_99887766"
     )
+    exposure = row["payload"]["section_a"]["value"]
+    facts = exposure["instrument_facts"]["value"]
+    facts["99887766"] = facts.pop(str(original_id))
     result = v2_result([row])
     assert result["plans"][0]["blindspots"]["value"][2]["reason_code"] == "zero_variance"
 
@@ -1171,12 +1246,57 @@ def test_v2_report_and_public_share_drop_section_e_sentinels(api_client, monkeyp
         assert response.status_code == 200
         report = ReportResponse.model_validate(response.json()["data"])
         assert report.user_level == level
+        instrument = next(
+            s for s in response.json()["data"]["sections"] if s["kind"] == "instrument"
+        )
+        assert [b["type"] for b in instrument["content"]["value"]] == [
+            "holdings",
+            "instrument_facts",
+        ]
     response = client.get("/v1/diagnosis/share/fixture-token/report")
     assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    projected = view.project_shared_report(view.report(result, detail="holdings"))
+    assert response.json()["data"] == projected
+    assert all(s["title"] != "输入持仓与解析结果" for s in projected["sections"])
+    raw = json.dumps(projected, ensure_ascii=False)
+    for secret in (
+        "600036.SH",
+        "招商银行",
+        "600519.SH",
+        "贵州茅台",
+        "99887766",
+        "instrument_id",
+        "instrument_facts",
+        "用户私密标签",
+        "私密原因",
+    ):
+        assert secret not in raw
+    blocks = [
+        block
+        for section in projected["sections"]
+        if section["content"]["status"] == "ready"
+        for block in section["content"]["value"]
+    ]
+    assert any(b["type"] == "distribution" for b in blocks)
+    assert any(
+        card["metric_id"] == "top1"
+        for b in blocks
+        if b["type"] == "metric_cards"
+        for card in b["items"]
+    )
     share = SharedReportResponse.model_validate(response.json()["data"])
-    selected = [s for s in share.sections if s.title in ("整体判断", "盲点检查")]
-    assert len(selected) == 2 and all(s.content.root.status == "ready" for s in selected)
+    selected = [s for s in share.sections if s.title in ("整体判断", "盲点检查", "方法与数据局限")]
+    assert len(selected) == 3 and all(s.content.root.status == "ready" for s in selected)
     plan = result["plans"][0]
     for part in (plan["blindspots"], plan["profile"], selected):
-        secrets = ("600036.SH", "招商银行", "99887766", "0.55331987", "用户私密标签", "私密原因")
+        secrets = (
+            "600036.SH",
+            "招商银行",
+            "99887766",
+            "0.55331987",
+            "0.44668013",
+            "用户私密标签",
+            "私密原因",
+        )
         assert all(secret not in str(part) for secret in secrets)
