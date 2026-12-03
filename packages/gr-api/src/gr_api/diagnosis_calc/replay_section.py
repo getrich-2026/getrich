@@ -244,7 +244,7 @@ def history_section(
             "nav": [float(p.nav) for p in points],
             "stock_position": [float(p.equity / p.nav) for p in points],
             "unexecuted": [asdict(u) for u in result.unexecuted],
-            "limiting_instrument_ids": [],
+            "limiting_instrument_ids": list(result.limiting_instrument_ids),
             "truncated_at": points[-1].day if stopped else None,
             "termination_reason": result.reason,
         }
@@ -306,8 +306,12 @@ def history_section(
     else:
         for field_name in ("portfolio_beta", "portfolio_benchmark_correlation"):
             out[field_name] = unavailable(
-                reason_code="benchmark_missing",
-                reason="缺少指定全收益基准序列。",
+                reason_code=(
+                    "data_not_validated"
+                    if effective_benchmark.status == "data_not_validated"
+                    else "benchmark_missing"
+                ),
+                reason=effective_benchmark.reason or "缺少指定全收益基准序列。",
                 window_target=window,
                 sample_count=0,
             )

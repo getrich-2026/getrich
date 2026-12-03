@@ -25,6 +25,7 @@ from gr_api.diagnosis_calc.exposure import (
     compute_exposure,
 )
 from gr_api.diagnosis_calc.history import (
+    BenchmarkSensitivity,
     DailyObservation,
     benchmark_sensitivity,
     correlation_view,
@@ -62,8 +63,16 @@ from gr_api.services import (
     diagnosis_scope,
 )
 from gr_api.services.diagnosis_benchmark import fetch_benchmark_returns, read_benchmark
-from gr_api.services.diagnosis_replay import replay_snapshot
+from gr_api.services.diagnosis_replay import (
+    REPLAY_DATASETS,
+    REPLAY_V2,
+    first_common_open,
+    replay_evidence,
+    replay_snapshot,
+)
 from gr_api.services.pick_symbols import parse_symbol
+from gr_data.common.replay_evidence import RQ_COVERAGE_START
+from gr_data.diagnostic_publication import normalize_industry_schemes
 from pydantic import TypeAdapter, ValidationError
 
 
@@ -397,6 +406,7 @@ async def _resolve_options(
     as_of: date,
     base: dict[str, Any] | None = None,
     reset: frozenset[str] = frozenset(),
+    plans: list[PlanInput] | None = None,
 ) -> dict[str, Any]:
     """返回 ResolvedCalculationOptions 同形字典。
 
@@ -413,7 +423,9 @@ async def _resolve_options(
             assert base is not None
             resolved.update({k: base[k] for k in keys})
 
-    schemes = {s["code"]: s for s in available.get("industry_schemes", [])}
+    schemes = {
+        s["code"]: s for s in normalize_industry_schemes(available.get("industry_schemes", []))
+    }
     if "industry_scheme" not in resolved:
         if requested.industry_scheme is not None:
             chosen = schemes.get(requested.industry_scheme)
@@ -515,10 +527,17 @@ async def _resolve_options(
                     raise ValueError("Invalid delisting date")
         except (KeyError, ValueError, TypeError) as exc:
             raise BadRequest("invalid portfolio replay publication", http_status=503) from exc
-    if replay_through is not None and as_of <= replay_through:
+    sealed = replay.get("version") == REPLAY_V2
+    if sealed:
+        await _validate_replay_starts(db, requested, plans or [])
+    if sealed or (replay_through is not None and as_of <= replay_through):
         if "replay_start" not in resolved:
             start_day = requested.replay_start or await _nth_trading_day_back(db, as_of, 253)
-            if start_day > as_of or await _trading_day_on_or_before(db, start_day) != start_day:
+            if sealed and requested.replay_start is not None:
+                on_open = await first_common_open(db, start_day)
+            else:
+                on_open = await _trading_day_on_or_before(db, start_day)
+            if start_day > as_of or on_open != start_day:
                 raise _issue_error(
                     "replay_start must be a trading day on or before as_of", "/options/replay_start"
                 )
@@ -534,6 +553,8 @@ async def _resolve_options(
                 resolved["stats_window"] = await _resolve_window(
                     db, requested.stats_window, as_of=as_of, path="/options/stats_window"
                 )
+            elif sealed and resolved["replay_start"] == as_of.isoformat():
+                resolved["stats_window"] = None
             else:
                 if resolved["replay_start"] >= as_of.isoformat():
                     raise _issue_error(
@@ -545,12 +566,18 @@ async def _resolve_options(
                     "start": resolved["replay_start"],
                     "end": as_of.isoformat(),
                 }
-        if resolved["stats_window"]["start"] >= resolved["stats_window"]["end"]:
+        if (
+            resolved["stats_window"]
+            and resolved["stats_window"]["start"] >= resolved["stats_window"]["end"]
+        ):
             raise _issue_error(
                 "statistics window must contain at least two trading days",
                 "/options/stats_window",
             )
-        if resolved["stats_window"]["start"] < resolved["replay_start"]:
+        if (
+            resolved["stats_window"]
+            and resolved["stats_window"]["start"] < resolved["replay_start"]
+        ):
             raise _issue_error(
                 "statistics cannot precede portfolio inception", "/options/stats_window"
             )
@@ -585,6 +612,84 @@ async def _resolve_options(
 # ===========================================================================
 # 代码解析与输入规范化（§7.2 第 1～6 步）
 # ===========================================================================
+
+
+async def _validate_replay_starts(
+    db: DictConnection, requested: CalculationOptions, plans: list[PlanInput]
+) -> None:
+    starts = [
+        ("/options/replay_start", requested.replay_start),
+        (
+            "/options/stats_window/start",
+            requested.stats_window.start if requested.stats_window else None,
+        ),
+    ]
+    if all(start is None for _, start in starts):
+        return
+    ids = sorted({iid for plan in plans for iid, weight in plan.quantized.items() if weight > 0})
+    async with db.cursor() as cur:
+        await cur.execute(
+            """SELECT instrument_id,list_date FROM meta.instruments
+               WHERE instrument_id=ANY(%s) AND list_date IS NOT NULL""",
+            (ids,),
+        )
+        rows = await cur.fetchall()
+    latest = max((row["list_date"] for row in rows), default=RQ_COVERAGE_START)
+    earliest = max(RQ_COVERAGE_START, latest)
+    invalid = [(path, start) for path, start in starts if start is not None and start < earliest]
+    if not invalid:
+        return
+    context = publication.current.get()
+    first = None
+    if context is None:
+        first = await first_common_open(db, earliest)
+    else:
+        async with db.cursor() as cur:
+            await cur.execute(
+                """WITH ranges AS (
+                     SELECT range_agg(daterange(coverage_start,coverage_end,'[]')) AS days
+                     FROM diag.data_version_component WHERE data_version_id=%s
+                       AND dataset_key=ANY(%s) GROUP BY dataset_key
+                   ), common AS (
+                     SELECT range_intersect_agg(days) AS days FROM ranges HAVING count(*)=%s
+                   )
+                   SELECT lower(span) AS start FROM common, unnest(days) span
+                   WHERE span @> %s::date""",
+                (
+                    context.version_id,
+                    list(REPLAY_DATASETS),
+                    len(REPLAY_DATASETS),
+                    context.as_of_date,
+                ),
+            )
+            span = await cur.fetchone()
+        if span:
+            first = await first_common_open(db, max(earliest, span["start"]))
+            if first and first > context.as_of_date:
+                first = None
+    error = BadRequest("显式起点早于已验证的回放范围。", http_status=422)
+    error.issues = []
+    for path, start in invalid:
+        limited = sorted(row["instrument_id"] for row in rows if row["list_date"] > start)
+        error.issues.append(
+            dict(
+                path=path,
+                code="option_unavailable",
+                message=f"受限标的 ID {limited}，首个可用共同开市日 {first or '未验证'}。",
+            )
+        )
+    raise error
+
+
+def _benchmark_binding() -> dict[str, Any]:
+    context = publication.current.get()
+    if (
+        context is not None
+        and ((context.version.get("available_options") or {}).get("replay") or {}).get("version")
+        == REPLAY_V2
+    ):
+        return {"data_version_id": context.version_id, "require_binding": True}
+    return {}
 
 
 def _normalized_symbol(raw: str) -> str:
@@ -1491,9 +1596,14 @@ async def _compute_history(
         iid: historical_volatility(returns, window=beta_window, min_samples=min_samples)
         for iid, returns in beta_inputs.items()
     }
-    reference = await fetch_benchmark_returns(
-        db, options.get("benchmark_instrument_id"), options.get("benchmark_version"), beta_window
+    benchmark = await fetch_benchmark_returns(
+        db,
+        options.get("benchmark_instrument_id"),
+        options.get("benchmark_version"),
+        beta_window,
+        **_benchmark_binding(),
     )
+    reference = benchmark.returns
     sensitivities = (
         {
             iid: benchmark_sensitivity(
@@ -1504,6 +1614,11 @@ async def _compute_history(
         if reference
         else {}
     )
+    if benchmark.status == "data_not_validated":
+        metric = unavailable(
+            reason_code="data_not_validated", reason=benchmark.reason or "基准版本未通过校验。"
+        )
+        sensitivities = {iid: BenchmarkSensitivity(metric, metric) for iid in ids}
     view = correlation_view(
         {iid: daily_returns(calendars[iid], observations[iid], window=corr_window) for iid in ids},
         window=corr_window,
@@ -1762,7 +1877,10 @@ async def _compute_plan(
             manifest = (context.version.get("available_options") or {}).get("replay") or {}
             _, missing = diagnosis_scope.input_weights(item.summary)
             hashes = manifest.get("dividend_sha256") or {}
-            if item.base_replay is None and (missing or any(str(i) not in hashes for i in ids)):
+            sealed = manifest.get("version") == REPLAY_V2
+            if item.base_replay is None and (
+                missing or (not sealed and any(str(i) not in hashes for i in ids))
+            ):
                 payload["section_c"] = unavailable(
                     reason_code="coverage_below_threshold",
                     reason="回放发布范围未覆盖全部正权重持仓。",
@@ -1772,18 +1890,8 @@ async def _compute_plan(
                     r["instrument_id"]: r["symbol"] for r in item.summary["calculation_holdings"]
                 }
                 start = date.fromisoformat(options["replay_start"])
-                if item.base_replay is None:
-                    await publication.require_coverage(
-                        db,
-                        start,
-                        as_of,
-                        (
-                            "market.stock_bar_1d",
-                            "meta.trading_calendar",
-                            "market.stock_suspend_event",
-                            "market.stock_suspend_coverage",
-                        ),
-                    )
+                if item.base_replay is None and not sealed:
+                    await publication.require_coverage(db, start, as_of, REPLAY_DATASETS)
                 try:
                     result = (
                         item.base_replay
@@ -1793,10 +1901,7 @@ async def _compute_plan(
                             {symbols[h.instrument_id]: h.weight for h in holdings},
                             start,
                             as_of,
-                            expected_hashes=hashes,
-                            dividend_signatures=manifest.get("dividend_signatures"),
-                            delisting_hash=manifest["delisting_sha256"],
-                            delist_dates=manifest.get("delist_dates"),
+                            **replay_evidence(manifest, context.version_id),
                         )
                     )
                 except ValueError as exc:
@@ -1809,12 +1914,14 @@ async def _compute_plan(
                     facts["replay_state"] = TypeAdapter(ReplayResult).dump_python(
                         result, mode="json"
                     )
-                    window = _window(options["stats_window"])
+                    stats = options["stats_window"]
+                    window = _window(stats) if stats is not None else (start, as_of)
                     bench = await read_benchmark(
                         db,
                         options.get("benchmark_instrument_id"),
                         options.get("benchmark_version"),
                         window,
+                        **_benchmark_binding(),
                     )
                     open_days = await _open_trading_days(db, window[0], window[1])
                     payload["section_c"] = history_section(
@@ -2147,6 +2254,7 @@ async def create_snapshot(
             params=spec["params"],
             available=data_version.get("available_options") or {},
             as_of=as_of,
+            plans=plans,
         )
         return await _persist_snapshot(
             db,
@@ -2223,15 +2331,6 @@ async def recompute_snapshot(
             else await _get_data_version_by_id(db, base["data_fingerprint"])
         )
         as_of: date = base["resolved_as_of_date"]
-        options = await _resolve_options(
-            db,
-            requested=req.options,
-            params=spec["params"],
-            available=data_version.get("available_options") or {},
-            as_of=as_of,
-            base=base["resolved_options"],
-            reset=frozenset(req.reset_to_default),
-        )
         async with db.cursor() as cur:
             await cur.execute(
                 """
@@ -2256,6 +2355,16 @@ async def recompute_snapshot(
             )
             for r in rows
         ]
+        options = await _resolve_options(
+            db,
+            requested=req.options,
+            params=spec["params"],
+            available=data_version.get("available_options") or {},
+            as_of=as_of,
+            plans=plans,
+            base=base["resolved_options"],
+            reset=frozenset(req.reset_to_default),
+        )
         prior = base["resolved_options"]
         same_replay_start = bool(
             options.get("replay_start") and options["replay_start"] == prior.get("replay_start")

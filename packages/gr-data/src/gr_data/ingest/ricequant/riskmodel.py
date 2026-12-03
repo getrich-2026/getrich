@@ -787,6 +787,7 @@ def run_risk_ingest(
             with conn.transaction():
                 # 与显式归属修改互斥，避免先检查归属、后写入期间发生切换。
                 with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(7342061105)")
                     cur.execute("LOCK TABLE ops.table_ownership IN SHARE ROW EXCLUSIVE MODE")
                     cur.execute("LOCK TABLE meta.symbol_map IN SHARE ROW EXCLUSIVE MODE")
                 owner = OwnershipManager(conn)

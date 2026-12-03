@@ -7,7 +7,7 @@
 
 覆盖 ``diag`` 不在 search_path 时的完整 SQL、UUID 参数绑定、请求幂等、跨用户计算
 复用、请求级数据隔离、范围校验、历史别名、重算拒绝及 5 方案 × 100 行上限。
-测试数据都带 ``diagnosis-pg-test`` 标记，teardown 会清理。
+夹具迁移随机命名的空库，结束后强制删除测试库。
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import asyncio
 import os
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from runpy import run_path
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -23,14 +25,13 @@ from zoneinfo import ZoneInfo
 import pytest
 from gr_api.errors import ApiError, Conflict
 from gr_api.schemas.diagnosis import (
+    CalculationOptions,
     HoldingItem,
     PortfolioPlan,
     RecomputeRequest,
     SnapshotRequest,
 )
 from gr_api.services import diagnosis as svc
-from gr_data.config import load_postgres
-from gr_tools.config import load_environment
 
 
 if TYPE_CHECKING:
@@ -65,19 +66,25 @@ _NAME = "diagnosis-pg-test"
 _EMAIL_PREFIX = "diagnosis-pg-test-"
 
 
-def _dsn() -> str:
-    cfg = load_postgres(load_environment())
-    return f"postgresql://{cfg.user}:{cfg.password}@{cfg.host}:{cfg.port}/{cfg.database}"
+@pytest.fixture(scope="module")
+def replay_helpers():
+    return run_path(str(Path(__file__).parents[2] / "gr-data/tests/test_diagnosis_daily_pg.py"))
 
 
-async def _connect(*, autocommit: bool = False) -> DictConnection:
+@pytest.fixture(scope="module")
+def diagnosis_dsn(replay_helpers):
+    with replay_helpers["isolated_dsn"]() as dsn:
+        yield dsn
+
+
+async def _connect(dsn: str, *, autocommit: bool = False) -> DictConnection:
     """连接测试库；失败时不让 pytest traceback 打印含密码的 DSN。"""
     import psycopg
     from psycopg.rows import dict_row
 
     try:
         return await psycopg.AsyncConnection.connect(
-            _dsn(),
+            dsn,
             autocommit=autocommit,
             row_factory=dict_row,
             options="-c timezone=Asia/Shanghai -c search_path=app,market,meta,public",
@@ -91,10 +98,11 @@ async def _connect(*, autocommit: bool = False) -> DictConnection:
 @pytest.fixture
 async def diagnosis_db(
     monkeypatch: pytest.MonkeyPatch,
+    diagnosis_dsn: str,
 ) -> AsyncIterator[tuple[DictConnection, UUID, UUID]]:
     """准备两名用户、范围内外标的、历史别名、交易日和独立数据版本。"""
     monkeypatch.setattr(svc, "_today", lambda: date(2099, 1, 6))
-    conn = await _connect()
+    conn = await _connect(diagnosis_dsn)
     user_a = uuid4()
     user_b = uuid4()
     try:
@@ -419,13 +427,14 @@ async def test_five_plans_with_one_hundred_rows_each(
 
 async def test_concurrent_authenticated_requests_are_idempotent(
     diagnosis_db: tuple[DictConnection, UUID, UUID],
+    diagnosis_dsn: str,
 ) -> None:
     _db, user_a, _user_b = diagnosis_db
     request = _request("concurrent", [HoldingItem(symbol=_SYMBOL_A)])
     key = str(uuid4())
 
     async def submit() -> tuple[dict, int]:
-        conn = await _connect(autocommit=True)
+        conn = await _connect(diagnosis_dsn, autocommit=True)
         try:
             return await svc.create_snapshot(
                 conn, request, user_id=str(user_a), idempotency_key=key
@@ -630,3 +639,120 @@ async def test_model_risk_path_with_injected_risk_model(
     risk = result["plans"][0]["section_b"]["value"]
     assert risk["volatility"]["by_method"]["forward"]["reason_code"] == "coverage_below_threshold"
     assert risk["l3_effective_count"]["reason_code"] == "coverage_below_threshold"
+
+
+async def _replay_request(dsn, tmp_path, replay_helpers, monkeypatch, *, legacy=False):
+    d1, d2, version = await asyncio.to_thread(
+        replay_helpers["seed_replay_days"], dsn, tmp_path, monkeypatch, legacy=legacy
+    )
+    monkeypatch.setattr(svc.publication, "_latest_completed_date", lambda: d2)
+    symbols = ("600000.SH",) if legacy else ("600000.SH", "000001.SZ")
+    request = _request("legacy" if legacy else "sealed", [HoldingItem(symbol=s) for s in symbols])
+    request.as_of_date = d2
+    if legacy:
+        request.options = CalculationOptions(replay_start=d1)
+    return request, version
+
+
+async def _submit(conn, request):
+    accepted, _ = await svc.create_snapshot(conn, request, user_id=None)
+    sid = UUID(accepted["snapshot_id"])
+    return sid, await svc.get_result(conn, sid, user_id=None)
+
+
+async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
+    diagnosis_dsn, tmp_path, replay_helpers, monkeypatch
+):
+    request, version = await _replay_request(diagnosis_dsn, tmp_path, replay_helpers, monkeypatch)
+    async with await _connect(diagnosis_dsn) as conn:
+        async with svc.publication.consistent_read(conn, mutation=True):
+            sid, first = await _submit(conn, request)
+        original = first["plans"][0]["section_c"]["value"]["replay"]["value"]
+        assert first["data_fingerprint"] == version
+        assert original["nav"] == [1.0, 1.05] and len(original["limiting_instrument_ids"]) == 2
+
+        async def unexpected(*args, **kwargs):
+            pytest.fail("benchmark-only recompute queried the replay reader")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(svc, "replay_snapshot", unexpected)
+            async with svc.publication.consistent_read(conn, mutation=True):
+                accepted, _ = await svc.recompute_snapshot(
+                    conn,
+                    sid,
+                    RecomputeRequest(options=CalculationOptions(benchmark="H00905.CSI")),
+                    user_id=None,
+                )
+                second = await svc.get_result(conn, UUID(accepted["snapshot_id"]), user_id=None)
+        assert second["plans"][0]["section_c"]["value"]["replay"]["value"] == original
+
+        async with (
+            svc.publication.consistent_read(conn, mutation=True),
+            conn.transaction(force_rollback=True),
+        ):
+            await conn.execute("SET LOCAL session_replication_role = 'replica'")
+            await conn.execute(
+                """DELETE FROM diag.replay_universe_member WHERE data_version_id=%s AND
+                   instrument_id=(SELECT instrument_id FROM meta.instruments
+                                     WHERE symbol='600000.SH')""",
+                (version,),
+            )
+            await conn.execute("SET LOCAL session_replication_role = 'origin'")
+            # 改用未缓存的权重组合，让方案重新核验封存成员。
+            request.plans[0].holdings = [
+                HoldingItem(symbol="600000.SH", weight=Decimal("0.6")),
+                HoldingItem(symbol="000001.SZ", weight=Decimal("0.4")),
+            ]
+            request.plans.append(
+                PortfolioPlan(
+                    plan_id="covered",
+                    holdings=[
+                        HoldingItem(symbol="000001.SZ"),
+                    ],
+                )
+            )
+            _, result = await _submit(conn, request)
+            missing, covered = [p["section_c"] for p in result["plans"]]
+            assert missing["reason_code"] == "data_not_validated"
+            assert covered["status"] == "ready"
+
+        async with conn.transaction(force_rollback=True):
+            await conn.execute("SET LOCAL session_replication_role = 'replica'")
+            await conn.execute(
+                "DELETE FROM diag.benchmark_version_binding WHERE data_version_id=%s", (version,)
+            )
+            with pytest.raises(ApiError, match="publication is unavailable"):
+                await svc.publication.require_publication(conn, version)
+
+
+@pytest.fixture
+def legacy_dsn(replay_helpers):
+    with replay_helpers["isolated_dsn"]() as dsn:
+        yield dsn
+
+
+async def test_manual_v1_publication_report_and_recompute(
+    legacy_dsn, tmp_path, replay_helpers, monkeypatch
+):
+    req, version = await _replay_request(
+        legacy_dsn, tmp_path, replay_helpers, monkeypatch, legacy=True
+    )
+    async with await _connect(legacy_dsn) as conn:
+        async with svc.publication.consistent_read(conn, mutation=True):
+            pub = await svc.publication.require_publication(conn)
+            assert pub["available_options"]["replay"]["version"] == "pa12-local-v1"
+            sid, report = await _submit(conn, req)
+            assert report["data_fingerprint"] == version
+            await svc.recompute_snapshot(conn, sid, RecomputeRequest(), user_id=None)
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO diag.data_version_invalidation
+                   (data_version_id,event_key,reason,dataset_key,partition_key)
+                   VALUES (%s,'test-v1','fixture','meta.instruments','fixture')""",
+                (version,),
+            )
+        async with svc.publication.consistent_read(conn, mutation=True):
+            result = await svc.get_result(conn, sid, user_id=None)
+            assert result["plans"][0]["section_c"]["value"]["replay"]["value"]["nav"] == [1.0, 1.0]
+            with pytest.raises(Conflict):
+                await svc.recompute_snapshot(conn, sid, RecomputeRequest(), user_id=None)

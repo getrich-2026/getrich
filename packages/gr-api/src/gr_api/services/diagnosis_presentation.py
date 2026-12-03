@@ -30,6 +30,7 @@ from gr_api.schemas.diagnosis_response import (
     SnapshotMeta,
     SnapshotProgress,
 )
+from gr_data.diagnostic_publication import normalize_industry_schemes
 
 
 SECTION_IDS = (
@@ -1428,7 +1429,7 @@ def project_public_options(
 
     schemes = source.get("industry_schemes")
     if isinstance(schemes, list):
-        projected["industry_schemes"] = [str(item) for item in schemes]
+        projected["industry_schemes"] = normalize_industry_schemes(schemes)
 
     benchmarks = source.get("benchmarks")
     if isinstance(benchmarks, list):
@@ -1445,7 +1446,16 @@ def project_public_options(
         projected["benchmarks"] = public_benchmarks
 
     replay = source.get("replay")
-    if isinstance(replay, dict):
+    if isinstance(replay, dict) and replay.get("version") == "pa12-universe-v2":
+        covered_count = replay["covered_count"]
+        projected["replay"] = {
+            "available": covered_count > 0,
+            "version": replay["version"],
+            "coverage_start": replay["coverage_start"],
+            "through_date": replay["through_date"],
+            "covered_count": covered_count,
+        }
+    elif isinstance(replay, dict):
         hashes = replay.get("dividend_sha256")
         covered_count = len(hashes) if isinstance(hashes, dict) else 0
         projected["replay"] = {

@@ -60,6 +60,7 @@ class ReplayResult:
     reason: str | None
     instrument_id: int | None
     unexecuted: tuple[Unfilled, ...] = ()
+    limiting_instrument_ids: tuple[int, ...] = ()
 
 
 def buy_and_hold(

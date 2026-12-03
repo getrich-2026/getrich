@@ -952,3 +952,7 @@ def test_public_options_projection_strips_per_stock_replay_hashes_and_scales_o1(
     assert large["replay"]["covered_count"] == 1000
     # 1000 股的 replay 摘要仅比 3 股多几个数字字符，绝不膨胀至百 KB 级
     assert abs(len(large_json) - len(small_json)) < 16
+
+    replay = dict(small["replay"], version="pa12-universe-v2", coverage_start="2018-01-01")
+    assert view.project_public_options({"replay": replay}, {})["replay"] == replay
+    assert small["industry_schemes"] == [{"code": "sw2021", "version": None}]

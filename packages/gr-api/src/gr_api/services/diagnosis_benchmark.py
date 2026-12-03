@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
@@ -27,6 +28,9 @@ async def read_benchmark(
     instrument_id: int | None,
     version: str | None,
     window: tuple[date, date],
+    *,
+    data_version_id: str | None = None,
+    require_binding: bool = False,
 ) -> BenchmarkReadResult:
     """校验整个全收益基准版本内容后返回身份与闭区间日简单收益。"""
     if instrument_id is None or not version:
@@ -38,6 +42,7 @@ async def read_benchmark(
             returns={},
             reason="未选择或缺少已准入的全收益基准。",
         )
+    bound = not require_binding
     async with db.cursor() as cur:
         await cur.execute(
             """
@@ -49,8 +54,23 @@ async def read_benchmark(
             (instrument_id, version),
         )
         rows = await cur.fetchall()
+        if require_binding and rows and re.fullmatch(r"[0-9a-f]{64}", version):
+            await cur.execute(
+                """SELECT 1 FROM diag.benchmark_version_binding b
+                   JOIN meta.instruments i USING(instrument_id)
+                   JOIN diag.data_version v USING(data_version_id)
+                   WHERE b.data_version_id=%s AND b.instrument_id=%s AND b.symbol=%s
+                     AND b.version=%s AND i.asset='index' AND i.exchange='CSI'
+                     AND i.symbol=b.symbol
+                     AND v.available_options->'benchmarks' @> jsonb_build_array(
+                         jsonb_build_object('instrument_id',b.instrument_id,
+                                            'symbol',b.symbol,'version',b.version))""",
+                (data_version_id, instrument_id, rows[0]["symbol"], version),
+            )
+            bound = await cur.fetchone() is not None
     values = {row["dt"]: row["simple_return"] for row in rows}
-    if not rows or benchmark_version(rows[0]["symbol"], values) != version:
+    expected = f"tushare-tr-{version}" if require_binding else version
+    if not bound or not rows or benchmark_version(rows[0]["symbol"], values) != expected:
         symbol = str(rows[0]["symbol"]) if rows else None
         raw_name = rows[0].get("name") if rows else None
         return BenchmarkReadResult(
@@ -77,12 +97,5 @@ async def read_benchmark(
     )
 
 
-async def fetch_benchmark_returns(
-    db: DictConnection,
-    instrument_id: int | None,
-    version: str | None,
-    window: tuple[date, date],
-) -> dict[date, float]:
-    """校验整个版本内容后返回指定闭区间的日简单收益；缺失或指纹不匹配返回空映射。"""
-    result = await read_benchmark(db, instrument_id, version, window)
-    return result.returns if result.status == "ok" else {}
+# 逐股 Beta 与 C 区使用同一个版本校验与状态契约。
+fetch_benchmark_returns = read_benchmark

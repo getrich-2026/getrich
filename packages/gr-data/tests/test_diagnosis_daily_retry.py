@@ -132,6 +132,7 @@ def test_phase_a_retry_archives_failed_attempt_and_fetches_fresh_data(
         start=day,
         end=day,
         reuse_raw=None,
+        no_auto_replay=True,
     )
     cfg = Mock(raw_root=tmp_path, environment=SimpleNamespace(values={}))
     assert cli.run(args, cfg) == 1

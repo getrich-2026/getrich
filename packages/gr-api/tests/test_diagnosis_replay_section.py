@@ -218,6 +218,9 @@ def test_period_comparison_missing_day_validation_failure_negative_zero_and_trun
     )
     assert sec_bad["value"]["period_comparison"]["reason_code"] == "data_not_validated"
     assert sec_bad["value"]["period_comparison"]["sample_count"] == 0
+    for key in ("portfolio_beta", "portfolio_benchmark_correlation"):
+        assert sec_bad["value"][key]["reason_code"] == "data_not_validated"
+    assert sec_bad["value"]["replay"]["value"]["nav"]
     # 独立组合净值与回撤仍可用
     assert sec_bad["value"]["max_drawdown"]["status"] == "degraded"
 
@@ -354,3 +357,7 @@ def test_four_day_drawdown_verification_and_report_text_blocks() -> None:
     )
     cards = next(b["items"] for b in legacy_blocks if b["type"] == "metric_cards")
     assert not any(c["metric_id"].startswith("period_") for c in cards)
+
+    one = _section(replace(_result([D(1)]), limiting_instrument_ids=(23, 25)), 0, 0)
+    assert one["replay"]["value"]["limiting_instrument_ids"] == [23, 25]
+    assert one["replay_volatility"]["status"] == "unavailable"

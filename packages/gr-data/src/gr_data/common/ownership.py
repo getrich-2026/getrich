@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import LiteralString, cast
 
 import psycopg
+from psycopg import sql
 from psycopg.pq import TransactionStatus
 
 
@@ -91,20 +93,33 @@ class OwnershipManager:
         """
         if target in MULTI_SOURCE_TABLES:
             return Ownership(target=target, provider=provider, channel=channel)
-        if not force:
-            # 快速只读路径：已归属他方时直接拒绝，避免触碰 INSERT 语句级触发器
-            # 并防止在顶层事务上获取/泄漏全局诊断排他锁 pg_advisory_xact_lock(7342061105)。
-            current = self.owner(target)
-            if current is not None and current.provider != provider:
-                raise OwnershipError(
-                    f"表 {target} 已归属 provider='{current.provider}'，"
-                    f"provider='{provider}' 不能 claim。需转移请用 force=True。"
-                )
-        if not self.conn.autocommit and self.conn.info.transaction_status == TransactionStatus.IDLE:
-            # 由调用方提交外层事务；下方只管理保存点。
+        idle = (
+            not self.conn.autocommit and self.conn.info.transaction_status == TransactionStatus.IDLE
+        )
+        if idle:
+            # 等锁后刷新快照。
             with self.conn.cursor() as cur:
-                cur.execute("SELECT 1")
+                query = "SELECT pg_advisory_xact_lock(7342061105)"
+                if not force:
+                    target_sql = sql.Literal(target).as_string()
+                    query += (
+                        f"; SELECT target,provider FROM {OWNERSHIP_TABLE} WHERE target={target_sql}"
+                    )
+                try:
+                    cur.execute(cast("LiteralString", query), prepare=False)
+                    if not force:
+                        cur.nextset()
+                        old = cur.fetchone()
+                        if old is not None and old[1] != provider:
+                            raise OwnershipError(f"表 {target} 已归属 {old[1]!r}，需显式转移。")
+                except Exception:
+                    self.conn.rollback()
+                    raise
         with self.conn.transaction(), self.conn.cursor() as cur:
+            if not idle:
+                cur.execute("SELECT pg_advisory_xact_lock(7342061105)")
+                if not force:
+                    self.check(target, provider)
             # 由同一条 UPSERT（PG 18+ RETURNING OLD）校验归属并读取实际被替换的 provider，
             # 作为并发 TOCTOU 竞态兜底并避免使用过期归属。
             cur.execute(
@@ -148,7 +163,10 @@ class OwnershipManager:
         return Ownership(target=target, provider=provider, channel=channel)
 
     def release(self, target: str) -> None:
-        with self.conn.cursor() as cur:
+        if not self.conn.autocommit and self.conn.info.transaction_status == TransactionStatus.IDLE:
+            self.conn.execute("SELECT 1")
+        with self.conn.transaction(), self.conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(7342061105)")
             cur.execute(f"DELETE FROM {OWNERSHIP_TABLE} WHERE target = %s", (target,))
 
     def list_all(self) -> list[Ownership]:

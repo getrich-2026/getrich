@@ -56,12 +56,17 @@ def test_artifact_tampering_is_rejected_before_writer_connection(monkeypatch, tm
     pl.DataFrame({"instrument_id": [1]}).write_parquet(file)
     data = {
         "importer_version": "code",
+        "day": "2024-01-03",
         "raw_root": str(raw),
         "canonical_files": {"canonical/meta.symbol_map.parquet": file_hash(file)},
         "raw_files": {},
     }
     data["artifact_hash"] = digest(data)
-    data["version_id"] = "daily-test"
+    data["version_id"] = daily._version_id(date.fromisoformat(data["day"]), data["artifact_hash"])
+    write_json(tmp_path / "prepared.json", data)
+    with pytest.raises(ValueError, match="version ID"):
+        write_json(tmp_path / "prepared.json", {**data, "version_id": "forged"})
+        daily._load(tmp_path)
     write_json(tmp_path / "prepared.json", data)
     pl.DataFrame({"instrument_id": [2]}).write_parquet(file)
     writer = Mock()
@@ -170,7 +175,7 @@ def test_new_listing_bootstraps_annual_source_with_old_announcement(tmp_path):
 
     import pandas as pd
     from gr_data.common.paths import RawPaths
-    from gr_data.diagnosis_daily.collect import collect_annual_backfill
+    from gr_data.diagnosis_daily import _annual_bootstrap
     from gr_data.ingest.tushare.financial import normalize_annual_roe
 
     class Supplier:
@@ -186,9 +191,12 @@ def test_new_listing_bootstraps_annual_source_with_old_announcement(tmp_path):
                 }
             )
 
-    raw, observed = collect_annual_backfill(
-        Supplier(), RawPaths(tmp_path), ["688827.SH"], date(2026, 11, 10)
-    )
+    args = RawPaths(tmp_path), ["688827.SH"], date(2026, 11, 10)
+    _annual_bootstrap(*args, Supplier(), False)
+    raw, observed = _annual_bootstrap(*args, None, True)
+    next(tmp_path.rglob("20251231.parquet")).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checksum"):
+        _annual_bootstrap(*args, None, True)
     frame = normalize_annual_roe(
         raw, symbol_ids={"688827.SH": 42}, as_of=date(2026, 11, 10), observed_at=observed
     )
@@ -377,6 +385,7 @@ def test_cli_probe_upstream_pending_exits_zero_without_archiving_or_fetching(mon
         cli, "latest_publication", lambda c: {"as_of_date": date(2026, 11, 18), "valid": True}
     )
 
+    monkeypatch.setattr(cli, "preflight_auto_replay", Mock())
     residual = tmp_path / "diagnosis/daily/2026-11-20/residual.json"
     write_json(residual, {"keep": True})
     monkeypatch.setattr(
@@ -717,3 +726,91 @@ def test_v4_daily_contract_and_l4_covariance_preflight(monkeypatch):
                 contract_version="diag-publication-v4",
             )
         )
+
+
+def test_auto_replay_date_and_run_day_range_gate(monkeypatch, tmp_path, capsys):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import gr_data.diagnosis_daily as daily
+    from gr_data.diagnosis_daily import cli
+
+    class ShanghaiAfternoon(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 3, 17, tzinfo=tz)
+
+    monkeypatch.setattr(cli, "datetime", ShanghaiAfternoon)
+    monkeypatch.setattr("gr_data.cli._pg", lambda cfg: Mock())
+    ts, rq = Mock(), Mock()
+    monkeypatch.setattr("gr_data.raw.tushare.client.TushareProClient", ts)
+    monkeypatch.setattr("gr_data.raw.ricequant.client.RqdatacClient", rq)
+    cfg = Mock(raw_root=tmp_path, environment=SimpleNamespace(values={}))
+    parser = build_parser()
+    args = parser.parse_args(["diagnosis-daily", "run", "--day", "2026-12-03", "--probe-upstream"])
+    assert cli.run(args, cfg) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "pending_upstream"
+    args.start = date(2026, 12, 2)
+    assert cli.run(args, cfg) == 1
+    args.day, args.end = None, date(2026, 12, 3)
+    assert cli.run(args, cfg) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "pending_upstream"
+    ts.assert_not_called()
+    rq.assert_not_called()
+
+    # 默认上界是上海昨日，省略 --end 仍应执行补跑。
+    yesterday = date(2026, 12, 2)
+    conn = MagicMock()
+    conn.execute.return_value.fetchall.return_value = [(yesterday,)]
+    conn.execute.return_value.fetchone.return_value = (1,)
+    connection = MagicMock()
+    connection.return_value.__enter__.return_value = conn
+    monkeypatch.setattr(cli, "connect", connection)
+    monkeypatch.setattr(
+        cli,
+        "latest_publication",
+        lambda _: {
+            "as_of_date": date(2026, 12, 1),
+            "valid": True,
+        },
+    )
+    prepare_day = Mock(return_value={"version_id": "v1"})
+    apply_day = Mock(return_value={"version_id": "v1"})
+    monkeypatch.setattr(cli, "prepare", prepare_day)
+    monkeypatch.setattr(cli, "apply", apply_day)
+    args = parser.parse_args(["diagnosis-daily", "run", "--start", str(yesterday)])
+    assert cli.run(args, cfg) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "complete"
+    assert prepare_day.call_args.args[2] == yesterday
+    assert prepare_day.call_args.kwargs["auto_replay"] is True
+    apply_day.assert_called_once()
+
+    future = date(2026, 12, 8)
+    args = parser.parse_args(["diagnosis-daily", "run", "--day", str(future)])
+    assert cli.run(args, cfg) == 1
+    previous = json.loads((tmp_path / "diagnosis/daily/last-run.json").read_text())
+    assert previous["status"] == "failed"
+    assert previous["reason"] == "Invalid completed trading-day range"
+    prepare_day.assert_called_once()
+    apply_day.assert_called_once()
+
+    monkeypatch.setattr(daily, "datetime", ShanghaiAfternoon)
+    direct_connect = Mock()
+    monkeypatch.setattr(daily, "connect", direct_connect)
+    with pytest.raises(ValueError, match="future"):
+        prepare(Mock(), tmp_path / "future", future, tushare=ts, ricequant=rq, auto_replay=True)
+    direct_connect.assert_not_called()
+
+
+def test_reverify_existing_benchmarks_requires_legacy_prefix():
+    from gr_data.common.benchmark import benchmark_version
+    from gr_data.diagnosis_daily.replay_inputs import reverify_existing_benchmarks
+
+    day, symbol = date(2026, 12, 2), "H00300.CSI"
+    version = benchmark_version(symbol, {day: 0.01})
+    legacy = {"instrument_id": 1, "symbol": symbol, "version": version}
+    bare = {**legacy, "version": version.removeprefix("tushare-tr-")}
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [(day, 0.01)]
+    assert reverify_existing_benchmarks(conn, [legacy, bare], day=day) == [legacy]

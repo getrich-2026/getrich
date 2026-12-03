@@ -627,7 +627,8 @@ def test_json_diagnosis_routes_declare_response_models() -> None:
         for route in router.routes
         if isinstance(route, APIRoute) and not route.path.endswith("/stream")
     ]
-    assert len(json_routes) == 10
+    assert len(json_routes) == 11
+    assert any(route.path.endswith("/instruments/search") for route in json_routes)
     assert any(route.path.endswith("/options") for route in json_routes)
     assert all(route.response_model is not None for route in json_routes)
 
@@ -682,7 +683,8 @@ def test_diagnosis_routes_keep_security_headers(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.anyio
-async def test_versioned_total_return_benchmark_drives_stock_beta(monkeypatch) -> None:
+@pytest.mark.parametrize("sealed", [False, True])
+async def test_versioned_total_return_benchmark_drives_stock_beta(monkeypatch, sealed) -> None:
     from gr_api.diagnosis_calc.history import DailyObservation
     from gr_api.schemas.diagnosis_response import RiskSection
     from gr_data.common.benchmark import benchmark_version
@@ -705,6 +707,16 @@ async def test_versioned_total_return_benchmark_drives_stock_beta(monkeypatch) -
         return {1: calendar}, observations
 
     version = benchmark_version("H00300.CSI", reference)
+    if sealed:
+        version = version.removeprefix("tushare-tr-")
+        monkeypatch.setattr(
+            svc,
+            "_benchmark_binding",
+            lambda: {
+                "require_binding": True,
+                "data_version_id": "v2",
+            },
+        )
 
     def benchmark_query(args):
         assert args == (300, version)
@@ -712,7 +724,18 @@ async def test_versioned_total_return_benchmark_drives_stock_beta(monkeypatch) -
             {"symbol": "H00300.CSI", "dt": day, "simple_return": r} for day, r in reference.items()
         ]
 
-    db = fake_db([("market.index_total_return_1d", benchmark_query)])
+    binding = [{}]
+
+    def bound(args):
+        assert args == ("v2", 300, "H00300.CSI", version)
+        return binding
+
+    db = fake_db(
+        [
+            ("market.index_total_return_1d", benchmark_query),
+            ("diag.benchmark_version_binding", bound),
+        ]
+    )
     monkeypatch.setattr(svc, "_trading_day_before", previous)
     monkeypatch.setattr(svc, "_fetch_daily_observations", load)
     options: dict[str, Any] = dict(
@@ -729,7 +752,14 @@ async def test_versioned_total_return_benchmark_drives_stock_beta(monkeypatch) -
     assert stock["beta"]["sample_count"] == 121
     reference[calendar[0]] += 0.01  # 即使被改的是统计区间外数据，原发布版本也不再匹配。
     changed, _, _ = await svc._compute_history(db, [1], params={}, options=options)
-    assert changed["instrument_betas"]["value"][0]["beta"]["reason_code"] == "benchmark_missing"
+    assert changed["instrument_betas"]["value"][0]["beta"]["reason_code"] == "data_not_validated"
+    if sealed:
+        reference[calendar[0]] = -0.003
+        binding.clear()
+        changed, _, _ = await svc._compute_history(db, [1], params={}, options=options)
+        assert (
+            changed["instrument_betas"]["value"][0]["beta"]["reason_code"] == "data_not_validated"
+        )
     options["benchmark_version"] = None
     risk, _, _ = await svc._compute_history(fake_db([]), [1], params={}, options=options)
     assert risk["instrument_betas"]["value"][0]["beta"]["reason_code"] == "benchmark_missing"

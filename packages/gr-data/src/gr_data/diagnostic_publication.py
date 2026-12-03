@@ -381,6 +381,20 @@ async def admit_risk_run(
             return admission_id
 
 
+def normalize_industry_schemes(
+    items: Sequence[str | Mapping[str, Any]],
+) -> list[dict[str, str | None]]:
+    """统一发布及公开选项的行业分类身份，拒绝同一代码的不同版本。"""
+    schemes: dict[str, str | None] = {}
+    for item in items:
+        entry = {"code": item} if isinstance(item, str) else item
+        code, version = entry["code"], entry.get("version") or None
+        if code in schemes and schemes[code] != version:
+            raise ValueError(f"Conflicting industry scheme versions: {code}")
+        schemes[code] = version
+    return [{"code": code, "version": version} for code, version in schemes.items()]
+
+
 async def publish_version(
     conn: DictConnection,
     *,
@@ -389,6 +403,7 @@ async def publish_version(
     components: Sequence[Component],
     available_options: dict[str, Any],
     contract_version: str | None = None,
+    after_publish: Callable[[DictConnection], Awaitable[None]] | None = None,
 ) -> str:
     """在排他屏障内一次发布完整清单；最新失效版本不能原地复活。
 
@@ -480,14 +495,6 @@ async def publish_version(
                 manifest["universe_admissions"] = universe_admissions
             if universe_scope:
                 manifest["contract_version"] = contract
-            digest = hashlib.sha256(
-                json.dumps(
-                    manifest,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    default=str,
-                ).encode()
-            ).hexdigest()
             await cur.execute(
                 """SELECT p.*,v.available_options,
                 diag.publication_is_valid(p.data_version_id) AS valid
@@ -496,6 +503,24 @@ async def publish_version(
                 (version_id,),
             )
             old = await cur.fetchone()
+            if "industry_schemes" in available_options and (
+                old is None or old["available_options"] != available_options
+            ):
+                available_options = {
+                    **available_options,
+                    "industry_schemes": normalize_industry_schemes(
+                        available_options["industry_schemes"]
+                    ),
+                }
+            manifest["available_options"] = available_options
+            digest = hashlib.sha256(
+                json.dumps(
+                    manifest,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                ).encode()
+            ).hexdigest()
             if old:
                 if not old["valid"] or old["manifest_hash"] != digest:
                     raise ValueError("Existing publication differs or is invalidated")
@@ -538,6 +563,8 @@ async def publish_version(
                         c["head_revision"],
                     ),
                 )
+            if after_publish is not None:
+                await after_publish(conn)
             await cur.execute("SELECT diag.publication_is_valid(%s) AS valid", (version_id,))
             valid_row = await cur.fetchone()
             if not valid_row or not valid_row["valid"]:

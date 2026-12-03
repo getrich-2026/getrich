@@ -240,7 +240,9 @@ async def test_read_benchmark_distinguishes_missing_invalid_and_symbol_fallback(
     ]
     valid_ver = benchmark_version("H00300.CSI", {r["dt"]: r["simple_return"] for r in rows})
     ok_db = fake_db([("FROM market.index_total_return_1d", lambda _: rows)])
-    bad_hash = await read_benchmark(ok_db, 40756, "wrong-version", (DAYS[0], DAYS[-1]))
+    bad_hash = await read_benchmark(
+        ok_db, 40756, valid_ver.removeprefix("tushare-tr-"), (DAYS[0], DAYS[-1])
+    )
     assert bad_hash.status == "data_not_validated"
 
     good = await read_benchmark(ok_db, 40756, valid_ver, (DAYS[0], DAYS[1]))
@@ -331,6 +333,7 @@ async def test_recompute_snapshot_reuses_replay_state_per_plan_across_benchmark_
         None,
     )
     saved_state = TypeAdapter(ReplayResult).dump_python(saved_replay, mode="json")
+    del saved_state["limiting_instrument_ids"]
     base_options = {
         "industry_scheme": None,
         "industry_scheme_version": None,
@@ -477,3 +480,169 @@ async def test_recompute_snapshot_reuses_replay_state_per_plan_across_benchmark_
             )
     finally:
         svc.publication.enabled.reset(token)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "exchange,cash,shares,listing_offset,expected_nav",
+    [
+        ("XSHG", None, "0.2", 1, "1.2"),
+        ("XSHE", None, "0.2", 0, "1.2"),
+        ("XSHE", None, "0.2", 1, None),
+        ("XSHG", None, "0.2", 2, None),
+        ("XSHG", "1", None, 0, "1.1"),
+    ],
+)
+async def test_sealed_nullable_events_and_next_trade_day(
+    exchange, cash, shares, listing_offset, expected_nav
+):
+    symbol = "600000.SH" if exchange == "XSHG" else "000001.SZ"
+    sha = "a" * 64
+
+    stock = dict(
+        instrument_id=23,
+        symbol=symbol,
+        exchange=exchange,
+        list_date=DAYS[0],
+        metadata_delist_date=None,
+        delist_date=None,
+        sealed_delist_date=None,
+        through_date=DAYS[1],
+        raw_sha256=sha,
+        event_count=1,
+        event_digest=sha,
+    )
+    event = dict(
+        ex_date=DAYS[1],
+        pay_date=DAYS[1] if cash else None,
+        record_date=DAYS[0],
+        cash_per_share=Decimal(cash) if cash else None,
+        shares_per_share=Decimal(shares) if shares else None,
+        implementation_date=DAYS[0],
+        share_listing_date=date(2026, 11, 18 + listing_offset) if shares else None,
+    )
+    observations = dict(
+        bar_id=23,
+        open=Decimal(10),
+        close=Decimal(10),
+        event_count=0,
+        full_suspend=False,
+        price_limit_status="NO_LIMIT",
+        limit_up=None,
+    )
+    version = dict(
+        data_version_id="v2",
+        as_of_date=DAYS[1],
+        published_at=None,
+        available_options={"replay": {"version": "pa12-universe-v2"}},
+    )
+    db = fake_db(
+        [
+            ("diag.publication_is_valid", lambda _: [{"valid": True}]),
+            ("FROM diag.data_version v ", lambda _: [version]),
+            (
+                "FROM diag.data_version_component",
+                lambda p: [
+                    dict(dataset_key=key, coverage_start=DAYS[0], coverage_end=DAYS[1])
+                    for key in p[1]
+                ],
+            ),
+            ("JOIN diag.replay_universe_member", lambda _: [stock]),
+            ("HAVING count(*)=2", lambda p: [{"trading_day": p[0]}]),
+            (
+                "FROM meta.trading_calendar",
+                lambda p: [
+                    dict(trading_day=d, prev_trading_day=DAYS[i - 1], next_trading_day=DAYS[i + 1])
+                    for i, d in enumerate(DAYS[:2])
+                    if d >= p[1]
+                ],
+            ),
+            (
+                "AS row_count",
+                lambda p: [{"row_count": 1, "digest": sha}] if p[-1] == "ricequant" else [],
+            ),
+            ("SELECT * FROM finance.dividend", lambda p: [event] if p[2] == "ricequant" else []),
+            (
+                "FROM market.stock_suspend_coverage",
+                lambda p: [dict(observations, trading_day=d) for d in DAYS[:2] if d >= p[-2]],
+            ),
+        ]
+    )
+    held = await replay_snapshot(db, {symbol: Decimal(1)}, DAYS[0], DAYS[1], data_version_id="v2")
+    if expected_nav is None:
+        assert held.stopped_on == DAYS[1]
+        assert [p.day for p in held.points] == DAYS[:1]
+    else:
+        assert [p.day for p in held.points] == DAYS[:2]
+        assert held.points[-1].nav == Decimal(expected_nav)
+        entered = await replay_snapshot(
+            db, {symbol: Decimal(1)}, DAYS[1], DAYS[1], data_version_id="v2"
+        )
+        assert [(p.day, p.nav) for p in entered.points] == [(DAYS[1], Decimal(1))]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("list_date", [date(2017, 12, 31), date(2018, 1, 1)])
+async def test_sealed_window_coverage_floor_does_not_list_older_stocks_as_limiting(
+    list_date, monkeypatch
+):
+    from gr_api.services import diagnosis_replay as replay
+
+    first_open = date(2018, 1, 2)
+    end = date(2018, 1, 5)
+    version = {"available_options": {"replay": {"version": replay.REPLAY_V2}}}
+    monkeypatch.setattr(replay.publication, "require_publication", AsyncMock(return_value=version))
+    coverage = AsyncMock()
+    monkeypatch.setattr(replay.publication, "require_coverage", coverage)
+
+    def first_common_open(params):
+        assert params == (date(2018, 1, 1),)
+        return [{"trading_day": first_open}]
+
+    db = fake_db([("HAVING count(*)=2", first_common_open)])
+    first, limiting = await replay._sealed_window(
+        db, "v2", [{"instrument_id": 23, "list_date": list_date}], date(2017, 12, 29), end
+    )
+    assert first == first_open
+    assert limiting == ()
+    coverage.assert_awaited_once_with(db, first_open, end, replay.REPLAY_DATASETS)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_ipo", [False, True])
+async def test_v2_explicit_dates_report_first_common_open_and_listing_ties(is_ipo):
+    from gr_api.schemas.diagnosis import OptionWindow
+
+    first_open = DAYS[-1] if is_ipo else date(2018, 1, 2)
+    db = fake_db(
+        [
+            (
+                "FROM meta.instruments",
+                lambda _: (
+                    [
+                        {"instrument_id": iid, "list_date": day}
+                        for iid, day in zip((23, 24), DAYS[1:], strict=True)
+                    ]
+                    if is_ipo
+                    else []
+                ),
+            ),
+            ("HAVING count(*)=2", lambda _: [{"trading_day": first_open}]),
+        ]
+    )
+    start = DAYS[0] if is_ipo else date(2017, 12, 29)
+    requested = CalculationOptions(
+        replay_start=start, stats_window=OptionWindow(start=start, end=DAYS[-1])
+    )
+    with pytest.raises(BadRequest) as error:
+        await svc._validate_replay_starts(
+            db, requested, [svc.PlanInput(0, "test", "test", [], "user", {}, {23: 1, 24: 1})]
+        )
+    assert error.value.http_status == 422
+    assert [i["path"] for i in error.value.issues] == [
+        "/options/replay_start",
+        "/options/stats_window/start",
+    ]
+    for issue in error.value.issues:
+        assert str(first_open) in issue["message"]
+        assert ("[23, 24]" if is_ipo else "[]") in issue["message"]

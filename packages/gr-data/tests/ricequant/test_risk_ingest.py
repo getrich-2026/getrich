@@ -33,12 +33,13 @@ class MemoryConnection:
         self.commits = 0
         self.rollbacks = 0
         self.fail_table = None
-        self.locked = False
+        self.locked = self.advisory_locked = False
         self.receipt_migration_applied = True
 
     @contextmanager
     def transaction(self):
         snapshot = copy.deepcopy(self.state)
+        previous_lock = self.advisory_locked
         previous_status = self.info.transaction_status
         outermost = previous_status == TransactionStatus.IDLE
         self.info.transaction_status = TransactionStatus.INTRANS
@@ -46,6 +47,7 @@ class MemoryConnection:
             yield
         except Exception:
             self.state = snapshot
+            self.advisory_locked = previous_lock
             if outermost:
                 self.rollbacks += 1
             raise
@@ -53,6 +55,8 @@ class MemoryConnection:
             if outermost:
                 self.commits += 1
         finally:
+            if outermost:
+                self.advisory_locked = False
             self.info.transaction_status = previous_status
 
     @contextmanager
@@ -101,7 +105,12 @@ class MemoryCursor:
             self.result = [record[1] or (None, None, None)] if record else []
         elif sql.endswith(" LIMIT 0"):
             self.result = []
+        elif sql == "SELECT pg_advisory_xact_lock(7342061105)":
+            assert self.conn.info.transaction_status == TransactionStatus.INTRANS
+            self.conn.advisory_locked = True
         elif sql.startswith("LOCK TABLE "):
+            if sql.startswith("LOCK TABLE ops.table_ownership "):
+                assert self.conn.advisory_locked
             self.conn.locked = True
         elif sql == "SELECT 1":
             self.result = [(1,)]

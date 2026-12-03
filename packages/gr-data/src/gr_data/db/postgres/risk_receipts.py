@@ -116,6 +116,7 @@ def _claim_evidence_table(conn: psycopg.Connection, target: str, channel: str) -
     channel 须与同批业务表的登记一致，否则 claim 的 UPSERT 会来回改写归属通道。
     """
     with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(7342061105)")
         cur.execute("LOCK TABLE ops.table_ownership IN SHARE ROW EXCLUSIVE MODE")
     OwnershipManager(conn).claim(target, _PROVIDER, channel=channel, force=False)
 

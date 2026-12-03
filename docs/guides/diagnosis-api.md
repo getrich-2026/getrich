@@ -500,6 +500,11 @@ PG_DB=getrich_v2 uv run python -m gr_api.replay_cli \
 
 ## 批次 B2 / B3 · 日更回放包、公开选项投影与同期基准收益对照（2026-11-26）
 
+- `pa12-universe-v2` 的 `/options` 回放摘要在下述字段外增加 `coverage_start`（`2018-01-01`）。
+  `industry_schemes` 返回 `[{"code": "sw2021", "version": null}]`。显式 `replay_start` 或
+  `stats_window.start` 早于覆盖起点或持仓上市日时返回 422。见 `issues[].path` 与
+  `message` 中的受限标的和首个可用共同开市日。默认起点调整见 `build_start` 与
+  `limiting_instrument_ids`。下述单日 422 约定适用于 V1，V2 可回放单个收盘点。
 - **公开 `/options` 白名单投影（B2）**：`GET /v1/diagnosis/options` 经 `project_public_options` 仅向客户端返回 `publication_scope`、`industry_schemes`、`benchmarks`（`instrument_id`/`symbol`/`version`）及 `replay` 摘要（`{available, version, through_date, covered_count}`）；服务端保留完整内部清单供回放核验，逐股 `dividend_sha256`、`dividend_signatures`、`delist_dates` 与私有原件路径不透传至客户端，回放摘要字节数与覆盖股票数无关（$O(1)$）。
 - **日更回放证据包与事务顺序（B2）**：`diagnosis-daily prepare` 支持可选 `--replay-bundle`，核验分红全历史、全市场退市名录与全收益基准原件并冻结哈希；`import_admitted_delistings` 仅写入已映射沪深 A 股退市记录（排除 B 股、北交所与未映射项并留存审计 JSON）；`import_total_return` 与日更事务在首次写入前显式启用 `SET LOCAL timescaledb.enable_event_triggers = 'on'`，确保跨年新建 chunk 挂载 `diag_chunk_truncate`。
 - **同窗累计收益对照与载荷升版（B3，`PAYLOAD_SCHEMA_VERSION = "7.6"`）**：

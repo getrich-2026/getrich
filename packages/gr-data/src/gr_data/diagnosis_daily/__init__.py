@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
+import os
 import shutil
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import date, datetime, timezone
+from functools import wraps
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
-from typing import Any, LiteralString
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from typing import Any, Concatenate, LiteralString, ParamSpec
 from uuid import UUID
 
 import polars as pl
@@ -23,6 +31,7 @@ from gr_data.common.contracts import TableContract
 from gr_data.common.ownership import OwnershipManager
 from gr_data.common.paths import RawPaths
 from gr_data.config.ricequant_risk import RiskOptions
+from gr_data.db import DictConnection
 from gr_data.db.postgres.risk_receipts import get_importer_version
 from gr_data.db.postgres.sync import PgConfig, connect
 from gr_data.diagnostic_publication import (
@@ -59,10 +68,22 @@ from .evidence import (
     write_json,
 )
 from .replay_inputs import (
+    DEFAULT_BENCHMARK_STARTS,
+    MANIFEST_DIGESTS,
+    SHANGHAI,
     apply_replay_bundle,
+    apply_replay_universe,
+    check_replay_prices,
+    frozen_replay,
+    latest_replay_version,
+    preflight_replay,
     prepare_replay_bundle,
+    prepare_replay_universe,
+    replay_universe,
     reverify_existing_benchmarks,
+    seal_replay_universe,
     verify_frozen_replay_files,
+    verify_replay_universe_files,
 )
 
 
@@ -182,6 +203,71 @@ def probe_upstream(
         return probe_upstream_exposure(conn, ricequant, day, options)
 
 
+def preflight_auto_replay(pg: PgConfig, day: date) -> None:
+    """在 CLI 可选上游探测前验证自动回放的只读前提。"""
+    with connect(pg) as conn, conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        preflight_replay(conn, day, DEFAULT_BENCHMARK_STARTS)
+
+
+def _version_id(day: date, artifact_hash: str) -> str:
+    return f"diag-v4-{day:%Y%m%d}-daily-{artifact_hash[:16]}"
+
+
+_P = ParamSpec("_P")
+
+
+def _lock_prepare(
+    fn: Callable[Concatenate[PgConfig, Path, _P], dict],
+) -> Callable[Concatenate[PgConfig, Path, _P], dict]:
+    @wraps(fn)
+    def locked(pg: PgConfig, artifact: Path, *args: _P.args, **kwargs: _P.kwargs) -> dict:
+        # 保留归档前后的锁 inode。
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        with artifact.with_name(f".{artifact.name}.prepare.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return fn(pg, artifact, *args, **kwargs)
+
+    return locked
+
+
+def _annual_bootstrap(
+    paths: RawPaths, symbols: list[str], day: date, source: Any, reuse: bool
+) -> tuple[pl.DataFrame, datetime]:
+    years = [day.year - 1, day.year - 2]
+    files = [
+        paths.dataset_file("tushare", "fina_indicator", f"annual-bootstrap/{code}/{year}1231")
+        for code in symbols
+        for year in years
+    ]
+    receipt = paths.dataset_dir("tushare", "daily_capture") / "annual-bootstrap.json"
+    if not reuse:
+        frame, observed = collect_annual_backfill(source, paths, symbols, day)
+        proof = json.loads(receipt.read_text())
+        proof["files"] = {str(p.relative_to(paths.root)): file_hash(p) for p in files}
+        write_json(receipt, proof)
+        return frame, observed
+    proof = json.loads(receipt.read_text())
+    if proof["years"] != years or sorted(proof["symbols"]) != sorted(symbols):
+        raise ValueError("Annual bootstrap scope differs")
+    frames = []
+    for p in files:
+        content = p.read_bytes()
+        if sha256(content).hexdigest() != proof["files"].get(str(p.relative_to(paths.root))):
+            raise ValueError("Annual bootstrap checksum mismatch")
+        frames.append(pl.read_parquet(BytesIO(content)))
+    frame = pl.concat(frames, how="vertical_relaxed")
+    observed = datetime.fromisoformat(proof["observed_at"])
+    if (
+        frame.height != proof["rows"]
+        or observed.utcoffset() is None
+        or observed > datetime.now(timezone.utc)
+    ):
+        raise ValueError("Invalid annual bootstrap receipt")
+    return frame, observed
+
+
+@_lock_prepare
 def prepare(
     pg: PgConfig,
     artifact: Path,
@@ -191,8 +277,23 @@ def prepare(
     ricequant: Any,
     reuse_raw: Path | None = None,
     replay_bundle: Path | None = None,
+    auto_replay: bool = False,
+    benchmark_starts: Mapping[str, date] = DEFAULT_BENCHMARK_STARTS,
+    tushare_token: str = "",
 ) -> dict:
     """阶段A：只读PG，网络与预检均在发布屏障之外；失败仅落盘报告。"""
+    if auto_replay and replay_bundle:
+        raise ValueError("Conflicting replay modes")
+    if auto_replay:
+        today = datetime.now(SHANGHAI).date()
+        if day > today:
+            raise ValueError("Target day is in the future")
+        if day == today:
+            return {
+                "status": "pending_upstream",
+                "day": str(day),
+                "reason": "Replay observation requires a previous Shanghai date",
+            }
     if (artifact / "prepared.json").exists():
         raise ValueError("Prepared artifacts are immutable; use apply or a new artifact directory")
     attempt_metadata = {}
@@ -212,6 +313,10 @@ def prepare(
         with connect(pg) as conn, conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             previous = latest_publication(conn)
+            benchmarks = preflight_replay(conn, day, benchmark_starts) if auto_replay else {}
+            if not previous["valid"]:
+                raise ValueError("Latest publication is invalid")
+            previous_replay_version = latest_replay_version(conn) if auto_replay else None
             options = risk_options(conn, day, previous)
         if day <= previous["as_of_date"]:
             raise ValueError(
@@ -240,7 +345,17 @@ def prepare(
             if current["data_version_id"] != previous["data_version_id"] or not current["valid"]:
                 raise ValueError("Current publication changed or is invalid")
             frames, metadata, symbols, start = normalize_tushare(conn, paths, day, observed)
-            ids = sorted(r["instrument_id"] for r in metadata["instruments"])
+            identities = replay_universe(conn, day, frames) if auto_replay else []
+            if auto_replay and (
+                preflight_replay(conn, day, benchmark_starts) != benchmarks
+                or latest_replay_version(conn) != previous_replay_version
+            ):
+                raise ValueError("Replay baseline changed during preparation")
+            if auto_replay:
+                check_replay_prices(frames, identities, day)
+            ids = sorted(
+                {r["instrument_id"] for r in metadata["instruments"]} | {r[0] for r in identities}
+            )
             before = fingerprints(conn, ids, start, day)
             owners = dict(
                 conn.execute("SELECT target,provider FROM ops.table_ownership").fetchall()
@@ -286,9 +401,27 @@ def prepare(
                 if replay_bundle is not None
                 else None
             )
+        universe_meta = None
+        if auto_replay:
+            phase = "replay_capture"
+            universe_meta = prepare_replay_universe(
+                artifact,
+                paths,
+                day=day,
+                starts=benchmark_starts,
+                identities=identities,
+                benchmarks=benchmarks,
+                previous_replay_version=previous_replay_version,
+                tushare=tushare,
+                ricequant=ricequant,
+                token=tushare_token,
+                reuse=reuse_raw is not None,
+            )
         if bootstrap:
             phase = "annual_financial_bootstrap"
-            extra, fiscal_observed = collect_annual_backfill(tushare, paths, bootstrap, day)
+            extra, fiscal_observed = _annual_bootstrap(
+                paths, bootstrap, day, tushare, reuse_raw is not None
+            )
             frames["fundamental.indicator_q"] = pl.concat(
                 [
                     frames["fundamental.indicator_q"],
@@ -341,10 +474,11 @@ def prepare(
             "raw_files": raw_files,
             "raw_root": str(paths.root.resolve()),
             **({"replay_bundle": replay_meta} if replay_meta is not None else {}),
+            **({"replay_universe": universe_meta} if universe_meta is not None else {}),
             **attempt_metadata,
         }
         evidence["artifact_hash"] = digest(evidence)
-        evidence["version_id"] = f"diag-v4-{day:%Y%m%d}-daily-{evidence['artifact_hash'][:16]}"
+        evidence["version_id"] = _version_id(day, evidence["artifact_hash"])
         write_json(artifact / "prepared.json", evidence)
         write_json(
             artifact / "status.json",
@@ -380,6 +514,13 @@ def _load(artifact: Path) -> tuple[dict, dict[str, pl.DataFrame], RawPaths, Risk
         != data["artifact_hash"]
     ):
         raise ValueError("Prepared artifact identity changed")
+    day = date.fromisoformat(data["day"])
+    if data["version_id"] != _version_id(day, data["artifact_hash"]):
+        raise ValueError("Prepared version ID does not match the artifact")
+    if data.get("replay_universe") is not None:
+        if data.get("replay_bundle") is not None:
+            raise ValueError("Conflicting frozen replay modes")
+        verify_replay_universe_files(artifact, data["replay_universe"], day)
     get_importer_version(require_clean=True)
     paths = RawPaths(data["raw_root"])
     frames = {}
@@ -469,25 +610,58 @@ async def _apply(
     start = date.fromisoformat(data["history_start"])
     if conn.info.transaction_status != TransactionStatus.INTRANS:
         raise ValueError("Phase B requires one outer transaction")
+    conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
     conn.execute("SET LOCAL lock_timeout='10s'")
     conn.execute("SET LOCAL statement_timeout='180s'")
     conn.execute("SET LOCAL timezone='Asia/Shanghai'")
+    lock_started = perf_counter()
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (BARRIER_KEY,))
+    conn.execute(
+        "LOCK TABLE ops.table_ownership,meta.instruments,meta.symbol_map IN "
+        "SHARE ROW EXCLUSIVE MODE"
+    )
+    locked = perf_counter()
+    universe = data.get("replay_universe")
+    bundle = data.get("replay_bundle")
+    frozen = universe if universe is not None else bundle
     old = _row(
         conn,
+        """SELECT diag.publication_is_valid(p.data_version_id) AS valid,
+                  m.dividend_batch_sha256,m.delisting_raw_sha256,m.delisting_receipt_sha256,
+                  (p.as_of_date,v.available_options->'replay'->>'version',
+                   r.evidence->>'artifact_hash') IS DISTINCT FROM (%s::date,%s::text,%s::text)
+                    AS evidence_mismatch
+           FROM diag.data_publication p JOIN diag.data_version v USING(data_version_id)
+           LEFT JOIN diag.replay_universe_manifest m USING(data_version_id)
+           LEFT JOIN diag.data_version_component c ON c.data_version_id=p.data_version_id
+             AND c.dataset_key='meta.instruments'
+           LEFT JOIN ops.diag_input_receipt r ON r.receipt_id=c.basic_receipt_id
+           WHERE p.data_version_id=%s""",
         (
-            "SELECT diag.publication_is_valid(data_version_id) AS valid FROM "
-            "diag.data_publication WHERE data_version_id=%s"
+            day,
+            frozen.get("version") if frozen else None,
+            data.get("artifact_hash"),
+            data["version_id"],
         ),
-        (data["version_id"],),
     )
     if old:
+        if old.get("evidence_mismatch") or (
+            universe is not None and any(old[key] != universe[key] for key in MANIFEST_DIGESTS)
+        ):
+            raise ValueError("Existing publication does not match frozen replay evidence")
         result = {"version_id": data["version_id"], "replay": True, "business_rows_written": 0}
-        if artifact is not None and data.get("replay_bundle") is not None:
+        if artifact is not None and frozen is not None:
             audit = artifact / "replay" / "delisting_audit.json"
             if not audit.exists():
-                original = artifact / data["replay_bundle"]["delisting"]["file"]
-                result["delisting_audit"] = rebuild_delisting_audit(conn, original)
+                if universe is None:
+                    result["delisting_audit"] = rebuild_delisting_audit(
+                        conn, artifact / frozen["delisting"]["file"]
+                    )
+                else:
+                    with frozen_replay(artifact, universe, day) as files:
+                        result["delisting_audit"] = rebuild_delisting_audit(
+                            conn, files["delistings"]
+                        )
         if not old["valid"]:
             if "delisting_audit" not in result:
                 raise ValueError("Existing daily publication is invalid; prepare a new observation")
@@ -498,11 +672,11 @@ async def _apply(
     current = latest_publication(conn)
     if current["data_version_id"] != data["previous_version"] or not current["valid"]:
         raise ValueError("Publication changed since phase A")
-    # 屏障防止常规写入；锁定归属和身份，避免并发采集修改CAS前提。
-    conn.execute(
-        "LOCK TABLE ops.table_ownership,meta.instruments,meta.symbol_map IN "
-        "SHARE ROW EXCLUSIVE MODE"
-    )
+    if universe is not None and (
+        latest_replay_version(conn) != universe["previous_replay_version"]
+        or replay_universe(conn, day, frames) != universe["identities"]
+    ):
+        raise ValueError("Replay baseline changed since phase A")
     if fingerprints(conn, data["baseline_ids"], start, day) != data["baseline"]:
         raise ValueError("Canonical inputs changed since phase A")
     if (
@@ -510,7 +684,21 @@ async def _apply(
         != data["owners"]
     ):
         raise ValueError("Input ownership changed since phase A")
-    # 首次可能新建 TimescaleDB chunk 前开启事件触发器，确保新建 chunk 挂上 diag_chunk_truncate。
+    master = frames["meta.instruments"]
+    existing_ids = {
+        r[0] for r in conn.execute("SELECT instrument_id FROM meta.instruments").fetchall()
+    }
+    new_ids = set(master["instrument_id"]) - existing_ids
+    if new_ids:
+        maximum = conn.execute(
+            "SELECT greatest(coalesce(max(instrument_id),0), (SELECT last_value "
+            "FROM meta.instruments_instrument_id_seq)) FROM meta.instruments"
+        ).fetchone()
+        if maximum is None or sorted(new_ids) != list(
+            range(maximum[0] + 1, maximum[0] + 1 + len(new_ids))
+        ):
+            raise ValueError("New stock identity allocation changed since phase A")
+    # 新建 TimescaleDB chunk 时启用诊断保护触发器。
     conn.execute("SELECT set_config('timescaledb.enable_event_triggers', 'on', true)")
     owner = OwnershipManager(conn)
     for table in _CONTRACTS:
@@ -518,15 +706,6 @@ async def _apply(
         if table != "meta.symbol_map" and data["owners"].get(table) is None:
             owner.claim(table, "tushare")
     written = 0
-    master = frames["meta.instruments"]
-    existing_ids = {
-        r[0] for r in conn.execute("SELECT instrument_id FROM meta.instruments").fetchall()
-    }
-    new_ids = set(master["instrument_id"]) - existing_ids
-    if new_ids:
-        maximum = conn.execute("SELECT max(instrument_id) FROM meta.instruments").fetchone()
-        if maximum is None or min(new_ids) <= maximum[0]:
-            raise ValueError("New stock identity allocation changed since phase A")
     master_contract = TableContract(
         schema="meta",
         table="instruments",
@@ -582,11 +761,20 @@ async def _apply(
     replay_manifest: dict[str, Any] | None = None
     delisting_audit = None
     benchmarks_manifest: list[dict[str, Any]] = []
-    if data.get("replay_bundle") is not None:
+    members = []
+    if universe is not None:
         if artifact is None:
-            raise ValueError("Replay bundle apply requires artifact path")
+            raise ValueError("Missing replay artifact path")
+        replay_manifest, benchmarks_manifest, members, delisting_audit = apply_replay_universe(
+            conn, artifact, universe, day, frames
+        )
+        if fail_after == "replay_ownership":
+            raise RuntimeError("Injected failure after replay ownership claims")
+    elif bundle is not None:
+        if artifact is None:
+            raise ValueError("Missing replay artifact path")
         replay_manifest, benchmarks_manifest, delist_result = apply_replay_bundle(
-            conn, artifact, data["replay_bundle"], day=day
+            conn, artifact, bundle, day=day
         )
         delisting_audit = delist_result["audit_payload"]
     if not benchmarks_manifest:
@@ -728,11 +916,23 @@ async def _apply(
         "universe_admission_id": str(admission),
         "calibrated": False,
     }
+
+    async def seal(conn: DictConnection) -> None:
+        assert replay_manifest is not None and universe is not None
+        await seal_replay_universe(
+            conn,
+            data["version_id"],
+            replay_manifest,
+            universe,
+            members,
+            benchmarks_manifest,
+            fail_after=fail_after,
+        )
+
     next_available: dict[str, Any] = {
         "publication_scope": scope,
-        "industry_schemes": list(
-            (current.get("available_options") or {}).get("industry_schemes") or ["sw2021"]
-        ),
+        "industry_schemes": (current.get("available_options") or {}).get("industry_schemes")
+        or ["sw2021"],
     }
     if benchmarks_manifest:
         next_available["benchmarks"] = benchmarks_manifest
@@ -745,12 +945,24 @@ async def _apply(
         components=components,
         available_options=next_available,
         contract_version=CONTRACT,
+        after_publish=seal if universe is not None else None,
     )
+    verify_started = perf_counter()
     conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
     if not _row(conn, "SELECT diag.publication_is_valid(%s) AS valid", (data["version_id"],))[
         "valid"
     ]:
         raise ValueError("Final publication failed validity check")
+    if universe is not None:
+        log.info(
+            "Replay publication verified day=%s members=%d lock_wait_s=%.3f "
+            "write_s=%.3f seal_check_s=%.3f",
+            day,
+            len(members),
+            locked - lock_started,
+            verify_started - locked,
+            perf_counter() - verify_started,
+        )
     if fail_after == "publication":
         raise RuntimeError("Injected failure after publication")
     if new_ids:
@@ -796,10 +1008,22 @@ def apply(pg: PgConfig, artifact: Path, *, fail_after: str | None = None) -> dic
         attempt_metadata["database_committed"] = True
         delisting_audit = result.pop("delisting_audit", None)
         if delisting_audit is not None:
-            write_delisting_audit(artifact / "replay" / "delisting_audit.json", delisting_audit)
-        if result.get("status") == "audit_recovered":
-            write_json(artifact / "status.json", {"phase": "B", **result})
-            return result
+            audit = artifact / "replay" / "delisting_audit.json"
+            audit.parent.mkdir(exist_ok=True)
+            with TemporaryDirectory(dir=audit.parent) as directory:
+                staged = Path(directory) / audit.name
+                write_delisting_audit(staged, delisting_audit)
+                try:
+                    os.link(staged, audit)
+                except FileExistsError:
+                    result.pop("status", None)
+                else:
+                    if result["replay"]:
+                        result["status"] = "audit_recovered"
+            if result["replay"]:
+                if result.get("status"):
+                    write_json(artifact / "status.json", {"phase": "B", **result})
+                return result
         with connect(pg) as conn, conn.transaction():
             if not _row(
                 conn, "SELECT diag.publication_is_valid(%s) AS valid", (result["version_id"],)
