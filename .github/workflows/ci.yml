@@ -155,6 +155,7 @@ jobs:
           - python-version: "3.11"
             coverage: false
             shard: others
+            postgres-service: true
             pytest-args: --ignore-glob=packages/gr-data/tests/*
           - python-version: "3.12"
             coverage: true
@@ -166,6 +167,8 @@ jobs:
           - python-version: "3.12"
             coverage: true
             shard: gr-data-others
+            # 日更回放用例需要连接 PG 并创建单独的测试库。
+            postgres-service: true
             pytest-args: >-
               packages/gr-data/tests
               --ignore=packages/gr-data/tests/test_tushare_etf_options.py
@@ -174,6 +177,7 @@ jobs:
           - python-version: "3.12"
             coverage: true
             shard: others
+            postgres-service: true
             pytest-args: --ignore-glob=packages/gr-data/tests/*
 
     env:
@@ -196,15 +200,15 @@ jobs:
       GETRICH_RESULT_BACKEND: redis://localhost:6379/1
 
     steps:
-      # gr-data 用例由 pg_dsn fixture 各自起容器，这里只提前拉镜像。
+      # 未启动共享 PG 的分片也可能由 pg_dsn fixture 自行起容器，先拉镜像。
       - name: Pull PostgreSQL image
-        if: matrix.shard != 'others'
+        if: ${{ !matrix.postgres-service }}
         run: docker pull -q "$TIMESCALE_IMAGE" > /dev/null &
 
       # 不用 services：它要等镜像拉取和健康检查结束才开始第一步，也无法传 postgres 参数。
       # 放到后台后，拉镜像与依赖安装同时进行。库用完即弃，关闭刷盘不影响 SQL 语义。
       - name: Start PostgreSQL
-        if: matrix.shard == 'others'
+        if: matrix.postgres-service
         run: |
           docker run -d --name postgres \
             --mount type=tmpfs,destination=/var/lib/postgresql \
@@ -235,7 +239,7 @@ jobs:
 
       # 用 TCP 探测：镜像初始化期间的临时服务只监听 unix socket，不会被误判为就绪。
       - name: Wait for PostgreSQL
-        if: matrix.shard == 'others'
+        if: matrix.postgres-service
         run: |
           timeout 120 bash -c 'until docker exec postgres pg_isready -h 127.0.0.1 -U quant -d "$PG_DB" -q 2>/dev/null; do sleep 0.5; done' || {
             cat "$RUNNER_TEMP/postgres.log"
