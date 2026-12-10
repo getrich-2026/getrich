@@ -35,6 +35,8 @@ from gr_api.schemas.diagnosis import (
 from gr_api.schemas.diagnosis_response import (
     DataQualityResponse,
     DiagnosisResult,
+    ErrorInfo,
+    ErrorIssue,
     ErrorResponse,
     InstrumentSearchResponse,
     PublishedOptionsResponse,
@@ -115,12 +117,12 @@ class DiagnosisRoute(APIRoute):
                         if get_current_request_id() != "-"
                         else request.headers.get("X-Request-Id") or uuid4().hex
                     ),
-                    error={
-                        "code": code,
-                        "message": message,
-                        "retryable": status_code >= 500,
-                        "issues": issues,
-                    },
+                    error=ErrorInfo(
+                        code=code,
+                        message=message,
+                        retryable=status_code >= 500,
+                        issues=[ErrorIssue.model_validate(issue) for issue in issues],
+                    ),
                 )
                 return JSONResponse(payload.model_dump(mode="json"), status_code=status_code)
 
@@ -319,11 +321,12 @@ async def get_data_quality(
     return success(data, rid)
 
 
-# ---------------------------------------------------------------- SSE 分批推送
+# ---------------------------------------------------------------- 同步期终态 SSE 与轮询回退
 
 
-async def _stream_sections(snapshot_id: UUID, result: dict, request: Request):
-    """当前同步实现只存在晚订阅：发送 meta 和完整终态，不补造批次。"""
+def _stream_sections(snapshot_id: UUID, result: dict, request: Request) -> AsyncIterator[bytes]:
+    """开流前校验终态并准备两帧使用的载荷。"""
+    result = DiagnosisResult.model_validate(result).model_dump(mode="json")
     meta = {k: result[k] for k in SnapshotMeta.model_fields}
     meta.update(
         run_status=result["run_status"],
@@ -345,21 +348,45 @@ async def _stream_sections(snapshot_id: UUID, result: dict, request: Request):
             for p in result["plans"]
         ],
     )
-    yield sse_frame("meta", meta, event_id="0")
-    if not await request.is_disconnected():
-        yield sse_frame("complete", result, event_id="1")
+
+    async def frames() -> AsyncIterator[bytes]:
+        yield sse_frame("meta", meta, event_id="0")
+        if not await request.is_disconnected():
+            yield sse_frame("complete", result, event_id="1")
+
+    return frames()
 
 
-@router.get("/snapshots/{snapshot_id}/stream", dependencies=[Depends(require_user)])
+@router.get(
+    "/snapshots/{snapshot_id}/stream",
+    dependencies=[Depends(require_user)],
+    response_class=Response,
+    responses={
+        200: {
+            "description": "终态 SSE，依次发送 meta 和完整的 complete。",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        },
+        202: {
+            "model": ApiResponse[SnapshotProgress],
+            "headers": {
+                "Retry-After": {
+                    "description": "轮询 /result 前等待的秒数。",
+                    "schema": {"type": "integer", "example": 1},
+                },
+            },
+        },
+    },
+)
 async def stream_snapshot(
     snapshot_id: UUID,
     request: Request,
     user_id: str = Depends(require_user),
-) -> StreamingResponse:
-    """SSE 分批推送。
+    rid: str = Depends(request_id),
+) -> Response:
+    """同步期的终态订阅仅发送 meta 与完整的 complete 两帧。
 
-    归属校验在这里**先行**做完（``get_result`` 内部会校验）：StreamingResponse
-    一旦开始就已经把 200 和响应头刷出去了，那之后再抛异常无法转成干净的 403/404。
+    pending 或 running 返回 202 和 Retry-After: 1，客户端可据此轮询 /result。
+    开流前完成归属校验、释放数据库连接并准备终态载荷。
     """
     # yield 型 FastAPI 依赖会等流结束才清理，不能把 get_db 挂在 SSE 路由上；
     # 在返回 StreamingResponse 前显式退出连接上下文，流只消费内存中的 result。
@@ -371,19 +398,20 @@ async def stream_snapshot(
         else:
             result = await diag_svc.get_result(db, snapshot_id, user_id=user_id)
 
-    if result["run_status"] in ("pending", "running"):
+    if result.get("run_status") in ("pending", "running"):
         return JSONResponse(
-            success(result, request.headers.get("X-Request-Id") or uuid4().hex),
+            success(result, rid),
             status_code=202,
             headers={"Retry-After": "1", "Cache-Control": "private, no-store"},
         )
 
+    frames = _stream_sections(snapshot_id, result, request)
     return StreamingResponse(
-        _stream_sections(snapshot_id, result, request),
+        frames,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",  # 关掉 nginx 缓冲，否则分批推送会被攒成一坨
+            "X-Accel-Buffering": "no",  # 关闭 nginx 缓冲，让客户端及时收到 SSE 帧
             "Connection": "keep-alive",
         },
     )

@@ -10,6 +10,7 @@
 * :mod:`gr_tools.fs` —— 有序目录递归遍历
 * :mod:`gr_tools.io` —— 按后缀分发的表格读取（csv / parquet / excel / feather）
 * :mod:`gr_tools.human` —— 日志与 CLI 输出的人性化格式化
+* :mod:`gr_tools.notify` —— 飞书群自定义机器人 Webhook 通知与运维告警卡片
 """
 
 from gr_tools.fs import get_files, list_paths
@@ -21,9 +22,12 @@ from gr_tools.io import (
     read_file,
     read_frame,
 )
+from gr_tools.notify import FeishuNotifier, FeishuWebhookConfig
 
 
 __all__ = [
+    "FeishuNotifier",
+    "FeishuWebhookConfig",
     "bytes_size",
     "cast_all_utf8",
     "get_files",

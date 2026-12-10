@@ -18,7 +18,6 @@ dependencies = [
     "gr-signal",
     "gr-tools",
     "numpy",
-    "orjson>=3.10",
     "prometheus-client>=0.20",
     "psycopg[binary,pool]>=3.2",
     "pydantic>=2.7,<3",

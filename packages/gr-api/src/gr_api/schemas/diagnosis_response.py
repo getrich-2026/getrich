@@ -21,6 +21,7 @@ from pydantic import (
     FiniteFloat,
     JsonValue,
     RootModel,
+    field_validator,
     model_validator,
 )
 
@@ -190,11 +191,19 @@ class PlanInputSummary(ApiModel):
     weight_mode: Literal["user", "equal"]
     holdings: list[HoldingEcho]
     calculation_holdings: list[CalculationHolding]
-    input_weight: Literal[1.0] = 1.0  # 始终为份额 1，不是原始金额或百分数之和
+    # 原始持仓的总份额以 1.0 表示。
+    input_weight: float = Field(default=1.0, json_schema_extra={"const": 1.0})
     resolved_weight: Ratio
     unresolved_weight: Ratio
     calculation_coverage_ratio: Ratio
     normalized_within_resolved_subset: bool
+
+    @field_validator("input_weight", mode="before")
+    @classmethod
+    def check_input_weight(cls, value: object) -> float:
+        if value != 1.0:
+            raise ValueError("input_weight must equal 1.0")
+        return 1.0
 
     @model_validator(mode="after")
     def check_weights(self) -> PlanInputSummary:

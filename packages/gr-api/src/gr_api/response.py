@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from gr_api.errors import ApiError
 from gr_api.logging_middleware import _current_request_id, get_current_request_id
 from gr_api.middleware import _STATIC_SECURITY_HEADERS
@@ -58,8 +58,8 @@ def register_exception_handlers(app: FastAPI) -> None:
     """注册全局异常处理器，所有响应都包装成 ApiResponse 形状。"""
 
     @app.exception_handler(ApiError)
-    async def _handle_api_error(request: Request, exc: ApiError) -> ORJSONResponse:
-        return ORJSONResponse(
+    async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse(
             status_code=exc.http_status,
             content=error_payload(exc.code, exc.message, _request_id(request)),
         )
@@ -67,7 +67,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(
         request: Request, exc: RequestValidationError
-    ) -> ORJSONResponse:
+    ) -> JSONResponse:
         # 取首个错误的可读信息
         errs = exc.errors()
         if errs:
@@ -75,13 +75,13 @@ def register_exception_handlers(app: FastAPI) -> None:
             msg = f"{loc}: {errs[0].get('msg', 'invalid')}"
         else:
             msg = "validation failed"
-        return ORJSONResponse(
+        return JSONResponse(
             status_code=422,
             content=error_payload(4220, msg, _request_id(request)),
         )
 
     @app.exception_handler(Exception)
-    async def _handle_unexpected(request: Request, exc: Exception) -> ORJSONResponse:
+    async def _handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
         # ServerErrorMiddleware 位于 RequestIdMiddleware 与 SecurityHeadersMiddleware 外层；
         # 显式补齐 request_id 日志上下文、X-Request-Id 与安全响应头，并在非 dev 环境隐藏异常细节。
         rid = _request_id(request)
@@ -104,7 +104,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         csp_policy = getattr(getattr(settings, "web", None), "csp_policy", "")
         if csp_policy:
             headers["Content-Security-Policy"] = csp_policy
-        return ORJSONResponse(
+        return JSONResponse(
             status_code=500,
             content=error_payload(5000, msg, rid),
             headers=headers,

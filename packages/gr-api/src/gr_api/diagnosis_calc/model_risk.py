@@ -409,7 +409,7 @@ def _model_correlation(
         na = unavailable(reason_code="not_applicable", reason="单只股票不适用两两相关性。")
         return dict(na), dict(na), dict(na), []
     ordered = sorted(ids)
-    if len(ordered) >= 2:
+    if ordered:
         b = np.array([model.exposures[i] for i in ordered], dtype=float)
         cov = b @ factor_cov @ b.T + np.diag([model.specific_variance[i] for i in ordered])
         var = np.diag(cov)

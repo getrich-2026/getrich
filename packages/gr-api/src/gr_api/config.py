@@ -1,4 +1,4 @@
-"""API 与 worker 按角色组装配置；导入不加载环境。"""
+"""按 API 和 worker 的需要显式加载并组装配置。"""
 
 from __future__ import annotations
 
@@ -21,11 +21,9 @@ from gr_tools.config import (
 
 @dataclass(frozen=True)
 class BacktestStorageConfig:
-    """Backtest artifact storage Configuration.
+    """回测产物的存储根目录，也是下载路径的允许范围。
 
-    The artifact root is the on-disk directory that ``BacktestArtifact.uri``
-    paths are allowed to resolve under. The binary download endpoint refuses
-    any path that escapes this root (path-traversal protection).
+    相对路径以项目根目录解析，严格模式下路径不存在会报错。
     """
 
     artifact_dir: Path
@@ -46,7 +44,7 @@ class BacktestStorageConfig:
 
 @dataclass(frozen=True)
 class WebConfig:
-    """Web Service Configuration (FastAPI)"""
+    """Web 服务的认证、跨域、安全策略和诊断配置。"""
 
     host: str
     port: int
@@ -55,8 +53,7 @@ class WebConfig:
     jwt_expire_minutes: int
     jwt_refresh_expire_hours: int
     csp_policy: str
-    # 开发期 mock 认证：开启后无 Bearer token 的请求按 X-User-Id 头识别用户。
-    # 任何人都能伪造该头，默认关闭，且只允许在 APP_ENV=dev 时开启。
+    # 仅开发环境可启用，缺少 Bearer token 时信任 X-User-Id。
     allow_mock_auth: bool = False
     diagnosis_publications_enabled: bool = False
     v1_diagnosis_only: bool = False
@@ -71,17 +68,12 @@ class WebConfig:
             source.get("JWT_SECRET", "getrich-dev-secret-change-in-prod")
             or "getrich-dev-secret-change-in-prod"
         )
-        jwt_expire_str = source.get("JWT_EXPIRE_MINUTES", "1440")  # default 24h
-        jwt_refresh_expire_str = source.get("JWT_REFRESH_EXPIRE_HOURS", "168")  # default 7d
-        # Default CSP: tight, dev-friendly. Override via CSP_POLICY env to
-        # deploy a stricter prod policy (e.g. drop 'unsafe-inline' once
-        # the frontend is built without inline scripts/styles).
+        jwt_expire_str = source.get("JWT_EXPIRE_MINUTES", "1440")  # 24 小时
+        jwt_refresh_expire_str = source.get("JWT_REFRESH_EXPIRE_HOURS", "168")  # 7 天
+        # 默认规则兼容本地开发，部署时可通过 CSP_POLICY 覆盖。
         csp_policy = (
             source.get(
                 "CSP_POLICY",
-                # dev defaults: allow Vite's HMR + inline styles that the
-                # shadcn/ui Tailwind layer uses; allow http://localhost/127.0.0.1
-                # for the dev backend; deny framing entirely.
                 "default-src 'self'; "
                 "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
                 "style-src 'self' 'unsafe-inline'; "
@@ -137,15 +129,12 @@ class WebConfig:
 
 @dataclass(frozen=True)
 class WorkerConfig:
-    """Backtest Worker Pool Configuration.
+    """回测任务执行配置。
 
-    P0: jobs run in-process via FastAPI BackgroundTasks
-    (GETRICH_WORKER_BACKEND=inproc). P1+: jobs dispatched to a
-    Celery worker pool backed by Redis
-    (GETRICH_WORKER_BACKEND=celery).
+    ``inproc`` 在 API 进程内执行，``celery`` 将任务投递给独立 worker，默认使用 Redis。
     """
 
-    backend: str  # 'inproc' or 'celery'
+    backend: str
     broker_url: str = field(repr=False)
     result_backend: str = field(repr=False)
     flower_url: str = field(repr=False)
@@ -175,7 +164,7 @@ class WorkerConfig:
 
 @dataclass(frozen=True)
 class WorkerSettings:
-    """后台任务运行配置，不含 Web 或供应商模型。"""
+    """API 与后台任务共用的日志、PostgreSQL、执行后端和产物配置。"""
 
     root: Path
     logging: LoggingConfig
@@ -186,7 +175,7 @@ class WorkerSettings:
 
 @dataclass(frozen=True)
 class ApiSettings(WorkerSettings):
-    """API 应用实例配置，供请求与后台任务显式使用。"""
+    """在共用配置上补充应用环境、Web 配置、管理员名单和支付回调密钥。"""
 
     env: str
     web: WebConfig
@@ -199,7 +188,7 @@ class ApiSettings(WorkerSettings):
 
 
 def load_worker_settings(environment: Environment | None = None) -> WorkerSettings:
-    """从一个环境快照组装 worker 需要的模型。"""
+    """读取或接收一个环境快照，组装 worker 所需配置。"""
     env = environment if environment is not None else load_environment()
     return WorkerSettings(
         root=env.root,
@@ -211,12 +200,12 @@ def load_worker_settings(environment: Environment | None = None) -> WorkerSettin
 
 
 def load_api_settings(environment: Environment | None = None) -> ApiSettings:
-    """应用创建时加载；不缓存成跨应用全局单例。"""
+    """应用创建时加载独立配置，并校验当前环境的 Web 安全要求。"""
     env = environment if environment is not None else load_environment()
     app_env = env.values.get("APP_ENV", "dev").strip().lower()
     web = WebConfig.from_env(env.strict, env.values)
     if web.allow_mock_auth and app_env != "dev":
-        # 先于其余校验，且不论是否严格模式都拒绝启动：误开即任何人可冒充任意用户。
+        # 认证限制独立于 STRICT_MODE。
         raise SettingsError("GETRICH_ALLOW_MOCK_AUTH is only allowed when APP_ENV=dev")
     if app_env not in {"dev", "staging", "prod"}:
         raise SettingsError("APP_ENV must be dev, staging or prod")

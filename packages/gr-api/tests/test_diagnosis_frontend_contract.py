@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from runpy import run_path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from gr_api.deps import get_db, require_user
 from gr_api.diagnosis_calc.exposure import (
@@ -29,6 +32,10 @@ from gr_api.diagnosis_calc.history import correlation_view, historical_volatilit
 from gr_api.diagnosis_calc.metrics import degraded, ok, unavailable
 from gr_api.diagnosis_calc.sections import risk_section, structure_section
 from gr_api.diagnosis_calc.weights import WEIGHT_UNITS, InputRow, normalize_plan
+from gr_api.errors import BadRequest
+from gr_api.logging_middleware import RequestIdMiddleware
+from gr_api.middleware import SecurityHeadersMiddleware
+from gr_api.routers import diagnosis as diagnosis_routes
 from gr_api.routers.diagnosis import _stream_sections, router
 from gr_api.schemas.diagnosis import RecomputeRequest, SnapshotRequest
 from gr_api.schemas.diagnosis_response import (
@@ -37,6 +44,7 @@ from gr_api.schemas.diagnosis_response import (
     CovarianceSpec,
     DataQualityResponse,
     DiagnosisResult,
+    ErrorResponse,
     ExposureMetrics,
     InstrumentFacts,
     MetricValue,
@@ -44,10 +52,13 @@ from gr_api.schemas.diagnosis_response import (
     ReportResponse,
     SectionResult,
     SharedReportResponse,
+    SnapshotMeta,
+    SnapshotProgress,
 )
 from gr_api.services import diagnosis as svc, diagnosis_presentation as view
 from gr_db import POSTGRES_DDL_DIR
 from pydantic import FiniteFloat, ValidationError
+from starlette.types import Message
 
 
 AS_OF = date(2026, 10, 29)
@@ -367,8 +378,6 @@ def test_matrix_rejects_wrong_dimensions() -> None:
 
 @pytest.fixture
 def api_client(monkeypatch: pytest.MonkeyPatch):
-    from gr_api.middleware import SecurityHeadersMiddleware
-
     app = FastAPI()
     app.add_middleware(SecurityHeadersMiddleware, csp_policy="default-src 'none'")
     app.include_router(router, prefix="/v1")
@@ -504,8 +513,6 @@ def test_openapi_exposes_sections_options_and_success_statuses(api_client) -> No
 
 
 def test_pending_result_report_and_quality_share_progress_contract(api_client, monkeypatch) -> None:
-    from gr_api.schemas.diagnosis_response import SnapshotMeta
-
     client, result = api_client
     progress = {k: result[k] for k in SnapshotMeta.model_fields}
     progress.update(
@@ -1300,3 +1307,294 @@ def test_v2_report_and_public_share_drop_section_e_sentinels(api_client, monkeyp
             "私密原因",
         )
         assert all(secret not in str(part) for secret in secrets)
+
+
+STREAM_PATH = "/v1/diagnosis/snapshots/{snapshot_id}/stream"
+STREAM_USER = "11111111-1111-4111-8111-111111111111"
+STREAM_AUTH = {"X-User-Id": STREAM_USER}
+SNAPSHOT_DEFAULTS = {"historical_result": False, "publication": None, "base_snapshot_id": None}
+
+
+@pytest.fixture
+def stream_client(monkeypatch: pytest.MonkeyPatch):
+    app = FastAPI()
+    app.state.settings = SimpleNamespace(
+        web=SimpleNamespace(allow_mock_auth=True, diagnosis_publications_enabled=False)
+    )
+    app.add_middleware(RequestIdMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, csp_policy="default-src 'none'")
+    app.include_router(router, prefix="/v1")
+    db = MagicMock()
+
+    @asynccontextmanager
+    async def connection():
+        yield db
+
+    async def db_dependency():
+        yield db
+
+    monkeypatch.setattr(diagnosis_routes.pg_pool, "connection", connection)
+    app.dependency_overrides[get_db] = db_dependency
+    with TestClient(app) as client:
+        yield client, db
+
+
+def _sse_frames(body: str) -> list[tuple[str, str, dict]]:
+    frames = []
+    for frame in body.rstrip("\n").split("\n\n"):
+        event, event_id, data = frame.splitlines()
+        assert (
+            event.startswith("event: ")
+            and event_id.startswith("id: ")
+            and data.startswith("data: ")
+        )
+        frames.append((event[7:], event_id[4:], json.loads(data[6:])))
+    return frames
+
+
+@pytest.mark.parametrize("status", ["pending", "running"])
+@pytest.mark.parametrize("inbound_id", [None, "", "client-request-id"])
+def test_stream_progress_request_id(stream_client, monkeypatch, status, inbound_id) -> None:
+    client, _ = stream_client
+    result, _ = fixture_result()
+    progress = SnapshotProgress.model_validate(
+        {
+            **{key: result[key] for key in SnapshotMeta.model_fields},
+            "run_status": status,
+            "plans": [
+                {
+                    "plan_id": "mine",
+                    "label": None,
+                    "run_status": status,
+                    "sections": dict.fromkeys(view.SECTION_IDS, status),
+                    "error": None,
+                }
+            ],
+        }
+    ).model_dump(mode="json")
+    monkeypatch.setattr(svc, "get_result", AsyncMock(return_value=progress))
+    headers = STREAM_AUTH.copy()
+    if inbound_id is not None:
+        headers["X-Request-Id"] = inbound_id
+
+    response = client.get(STREAM_PATH.format(snapshot_id=result["snapshot_id"]), headers=headers)
+
+    assert response.status_code == 202
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["retry-after"] == "1"
+    assert response.headers["cache-control"] == "private, no-store"
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"] == progress
+    assert response.headers["x-request-id"] == body["request_id"]
+    if inbound_id:
+        assert body["request_id"] == inbound_id
+    else:
+        assert UUID(body["request_id"]).version == 4
+    assert set(SECURITY_HEADERS) <= response.headers.keys()
+
+
+def test_stream_openapi_responses(stream_client) -> None:
+    client, _ = stream_client
+    schema = client.get("/openapi.json").json()
+    responses = schema["paths"][STREAM_PATH]["get"]["responses"]
+    models = schema["components"]["schemas"]
+    assert responses["200"]["content"] == {"text/event-stream": {"schema": {"type": "string"}}}
+    progress = responses["202"]
+    retry_after = progress["headers"]["Retry-After"]
+    assert retry_after["schema"]["type"] == "integer"
+    assert retry_after["description"]
+    envelope_ref = progress["content"]["application/json"]["schema"]["$ref"]
+    envelope = models[envelope_ref.rsplit("/", 1)[-1]]
+    assert envelope["title"] == "ApiResponse[SnapshotProgress]"
+    data_ref = envelope["properties"]["data"]["$ref"]
+    assert models[data_ref.rsplit("/", 1)[-1]]["title"] == "SnapshotProgress"
+    for code in ("401", "403", "404", "409", "422", "503"):
+        error = responses[code]["content"]["application/json"]["schema"]
+        assert error["$ref"] == "#/components/schemas/ErrorResponse"
+
+
+@pytest.mark.parametrize(
+    ("status", "omit_defaults"),
+    [
+        ("succeeded", False),
+        ("partially_succeeded", False),
+        ("failed", False),
+        ("partially_succeeded", True),
+    ],
+)
+def test_stream_terminal_matches_result(stream_client, monkeypatch, status, omit_defaults) -> None:
+    client, _ = stream_client
+    if status == "succeeded":
+        result = v2_result([green_row()])
+    else:
+        result, _ = fixture_result(failed=status == "failed")
+    if omit_defaults:
+        for field in SNAPSHOT_DEFAULTS:
+            del result[field]
+    monkeypatch.setattr(svc, "get_result", AsyncMock(return_value=result))
+    url = STREAM_PATH.format(snapshot_id=result["snapshot_id"])
+
+    response = client.get(url, headers=STREAM_AUTH)
+    result_response = client.get(url.removesuffix("/stream") + "/result", headers=STREAM_AUTH)
+
+    assert response.status_code == result_response.status_code == 200
+    assert response.headers["content-type"].split(";")[0] == "text/event-stream"
+    frames = _sse_frames(response.text)
+    assert [(event, event_id) for event, event_id, _ in frames] == [
+        ("meta", "0"),
+        ("complete", "1"),
+    ]
+    meta, complete = frames[0][2], frames[1][2]
+    assert complete == result_response.json()["data"]
+    assert meta["run_status"] == complete["run_status"] == status
+    assert {key: meta[key] for key in SnapshotMeta.model_fields} == {
+        key: complete[key] for key in SnapshotMeta.model_fields
+    }
+    if omit_defaults:
+        assert {key: complete[key] for key in SNAPSHOT_DEFAULTS} == SNAPSHOT_DEFAULTS
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("data_quality", None), ("run_status", None), ("run_status", "bad")]
+)
+def test_stream_invalid_terminal_fails_before_opening(
+    stream_client, monkeypatch, field, value
+) -> None:
+    client, _ = stream_client
+    result, _ = fixture_result()
+    if value is None:
+        del result[field]
+    else:
+        result[field] = value
+    monkeypatch.setattr(svc, "get_result", AsyncMock(return_value=result))
+    streaming_response = MagicMock(wraps=diagnosis_routes.StreamingResponse)
+    monkeypatch.setattr(diagnosis_routes, "StreamingResponse", streaming_response)
+
+    with pytest.raises(ValidationError, match=field):
+        client.get(STREAM_PATH.format(snapshot_id=result["snapshot_id"]), headers=STREAM_AUTH)
+
+    streaming_response.assert_not_called()
+
+
+@pytest.mark.parametrize("publications_enabled", [False, True])
+def test_stream_releases_read_contexts_before_first_frame(
+    stream_client, monkeypatch, publications_enabled
+) -> None:
+    client, db = stream_client
+    client.app.state.settings.web.diagnosis_publications_enabled = publications_enabled
+    events: list[str] = []
+    result, _ = fixture_result()
+    encode_frame = diagnosis_routes.sse_frame
+
+    @asynccontextmanager
+    async def connection():
+        events.append("connection entered")
+        yield db
+        events.append("connection exited")
+
+    @asynccontextmanager
+    async def consistent_read(connection_db):
+        assert connection_db is db
+        events.append("consistent read entered")
+        yield
+        events.append("consistent read exited")
+
+    async def get_result(connection_db, snapshot_id, *, user_id):
+        assert connection_db is db
+        assert str(snapshot_id) == result["snapshot_id"]
+        assert user_id == STREAM_USER
+        events.append("result read")
+        return result
+
+    def sse_frame(event, data, *, event_id):
+        events.append(event)
+        return encode_frame(event, data, event_id=event_id)
+
+    monkeypatch.setattr(diagnosis_routes.pg_pool, "connection", connection)
+    monkeypatch.setattr(diagnosis_routes, "consistent_read", consistent_read)
+    monkeypatch.setattr(svc, "get_result", get_result)
+    monkeypatch.setattr(diagnosis_routes, "sse_frame", sse_frame)
+
+    response = client.get(
+        STREAM_PATH.format(snapshot_id=result["snapshot_id"]), headers=STREAM_AUTH
+    )
+
+    assert response.status_code == 200
+    read_events = ["result read"]
+    if publications_enabled:
+        read_events = ["consistent read entered", *read_events, "consistent read exited"]
+    assert events == ["connection entered", *read_events, "connection exited", "meta", "complete"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("disconnected", [False, True])
+async def test_stream_sections_handles_missing_defaults_and_disconnect(disconnected: bool) -> None:
+    result, _ = fixture_result()
+    for field in SNAPSHOT_DEFAULTS:
+        del result[field]
+    probes: list[bool] = []
+
+    async def receive() -> Message:
+        probes.append(disconnected)
+        if disconnected:
+            return {"type": "http.disconnect"}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = Request({"type": "http"}, receive=receive)
+    frames = _stream_sections(UUID(result["snapshot_id"]), result, request)
+    meta = _sse_frames((await anext(frames)).decode())
+    assert probes == []
+    assert [(event, event_id) for event, event_id, _ in meta] == [("meta", "0")]
+    assert {key: meta[0][2][key] for key in SNAPSHOT_DEFAULTS} == SNAPSHOT_DEFAULTS
+    remaining = [frame async for frame in frames]
+    assert probes == [disconnected]
+    if disconnected:
+        assert remaining == []
+    else:
+        assert len(remaining) == 1
+        assert _sse_frames(remaining[0].decode()) == [
+            ("complete", "1", {**result, **SNAPSHOT_DEFAULTS})
+        ]
+
+
+@pytest.mark.parametrize(
+    ("status", "error_code"),
+    [
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (404, "not_found"),
+        (422, "validation_error"),
+        (503, "data_unavailable"),
+    ],
+)
+def test_stream_error_boundaries(stream_client, monkeypatch, status, error_code) -> None:
+    client, db = stream_client
+    snapshot_id = "invalid" if status == 422 else str(uuid4())
+    headers = {} if status == 401 else STREAM_AUTH
+    cursor = db.cursor.return_value.__aenter__.return_value
+    cursor.execute = AsyncMock()
+    cursor.fetchone = AsyncMock(return_value={"user_id": str(uuid4())} if status == 403 else None)
+    if status == 503:
+        monkeypatch.setattr(
+            svc,
+            "get_result",
+            AsyncMock(
+                side_effect=BadRequest("diagnostic input barrier timed out", http_status=503)
+            ),
+        )
+
+    response = client.get(STREAM_PATH.format(snapshot_id=snapshot_id), headers=headers)
+
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/json"
+    body = ErrorResponse.model_validate(response.json())
+    assert body.request_id == response.headers["x-request-id"]
+    assert UUID(body.request_id).version == 4
+    assert body.error.code == error_code
+    assert body.error.retryable is (status == 503)
+    assert set(SECURITY_HEADERS) <= response.headers.keys()
+    if status == 422:
+        assert [issue.path for issue in body.error.issues] == ["/path/snapshot_id"]
+    if status in (401, 422):
+        db.cursor.assert_not_called()

@@ -9,34 +9,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 
 
-# Round #1204 (Tier 1): psycopg3 (async driver) is incompatible with the
-# default ``ProactorEventLoop`` on Windows — uvicorn on Win uses
-# Proactor by default, and the moment we touch ``pg_pool.init()`` in
-# the FastAPI lifespan we get a noisy "Psycopg cannot use the
-# ProactorEventLoop to run in async mode" stack trace. Linux + macOS
-# are unaffected (they default to SelectorEventLoop already).
-#
-# The fix is platform-scoped — DO NOT touch the policy on POSIX. We
-# register SelectorEventLoop only on Windows, and we do it at module
-# import time so it wins regardless of who starts the event loop
-# (uvicorn, pytest-asyncio, the celery worker, etc.).
-#
-# Verified against the actual error:
-#   error connecting in 'pool-1': Psycopg cannot use the
-#   'ProactorEventLoop' to run in async mode. Please use a compatible
-#   event loop, for instance by running
-#   'asyncio.run(..., loop_factory=asyncio.SelectorEventLoop(
-#       selectors.SelectSelector()))'
+# psycopg3 的异步连接不支持 Windows 默认的 ProactorEventLoop。
+# 在事件循环创建前切换到 SelectorEventLoop。
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
 from gr_api.config import ApiSettings, load_api_settings
 from gr_api.logging_middleware import (
     RequestIdLogFilter,
@@ -76,29 +60,11 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialize the PG pool, start the LISTEN pump, serve, then tear down.
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    """先初始化 PostgreSQL 连接池，再按配置启动回测监听器，关闭时顺序相反。
 
-    Order matters: ``pg_pool.init()`` must come first (the listener
-    is configured against the same DSN but opens its own dedicated
-    connection; it does not borrow from the pool). ``pg_pool.close()``
-    must come last so the listener's ``stop()`` can still touch its
-    conn during shutdown.
-
-    The listener is wired into the 3 SSE service modules so the
-    ``stream_*_events`` generators can ``subscribe(job_id)`` and
-    wake up within ~10ms of a worker-side ``pg_notify`` instead of
-    waiting up to ``POLL_INTERVAL_S`` (1s) for the next poll tick.
-
-    **Multi-worker guard**: when ``uvicorn --workers N`` runs, the
-    lifespan runs N times in N processes. We only want ONE process
-    to hold the LISTEN connection. The ``BacktestJobListener``
-    itself races for a PG advisory lock inside ``_reconnect`` —
-    first worker to grab it becomes the holder; the others get
-    ``is_holder=False`` and stay quiet, so the SSE generators on
-    those workers fall back to 1 s polling (still functional, just
-    slightly higher latency). The lock is released explicitly in
-    ``stop()``.
+    拿到 PostgreSQL advisory lock 的进程通过独立连接接收通知，唤醒回测 SSE。
+    其他进程的 SSE 每秒轮询一次，监听器停止时释放锁。
     """
     settings = app.state.settings
     setup_logging(settings.logging, filters=(RequestIdLogFilter(),))
@@ -113,29 +79,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         wf_svc._LISTENER = None
     else:
         listener = BacktestJobListener(settings.postgres)
-        await listener.start()  # may silently fail to be the holder
+        await listener.start()
 
         if listener.is_holder:
-            # Wire into the 3 SSE service modules so generators
-            # ``subscribe(job_id)`` and wake up within ~10ms of a
-            # worker-side ``pg_notify``.
+            # 让三类回测 SSE 通过同一个监听器接收通知。
             job_svc._LISTENER = listener
             sweep_svc._LISTENER = listener
             wf_svc._LISTENER = listener
         else:
-            # Non-holder workers — leave _LISTENER unset (the SSE
-            # generators check ``if _LISTENER is None`` and fall back
-            # to polling). Also reset the service-module globals so
-            # a previous holder that got rotated out doesn't leave a
-            # stale listener behind.
+            # 清除旧监听器引用，让 SSE 回退到轮询。
             job_svc._LISTENER = None
             sweep_svc._LISTENER = None
             wf_svc._LISTENER = None
-            # The listener object is not useful on this worker; we
-            # still call ``stop()`` to clean up the failed-to-acquire
-            # conn and the would-be subscribers dict.
             await listener.stop()
-            listener = None  # noqa: F841 — for the ``finally`` clause
+            listener = None  # noqa: F841 — 避免在 finally 中重复停止。
 
     try:
         yield
@@ -153,7 +110,6 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     app = FastAPI(
         title="GetRich API",
         version="1.1.0",
-        default_response_class=ORJSONResponse,
         lifespan=lifespan,
     )
 
@@ -164,15 +120,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
         app.state.task_queue = make_celery_app(settings)
 
-    # RequestIdMiddleware MUST be the OUTERMOST layer so that
-    # every other middleware (security headers, metrics, CORS)
-    # and every route handler share the same ``request_id``
-    # context. We register it FIRST so Starlette's stack runs
-    # it LAST on the way out, which means by the time the
-    # response is built the var is still bound (we reset it in
-    # the ``finally`` block). The body envelope's ``request_id``
-    # and the ``X-Request-Id`` response header are both
-    # populated from this single value.
+    # Starlette 将后注册的中间件放在外层。响应信封和 X-Request-Id 头共用请求 ID。
     app.add_middleware(RequestIdMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -182,28 +130,20 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Defense-in-depth security headers. Set on every response
-    # (including 4xx/5xx envelopes and `/health`) so a future bug in
-    # a router doesn't accidentally drop CSP. See middleware.py for
-    # the rationale on each header.
+    # 统一为内层返回的响应添加安全头，包括 /health 和已处理的错误响应。
     app.add_middleware(
         SecurityHeadersMiddleware,
         csp_policy=settings.web.csp_policy,
     )
 
-    # Prometheus HTTP request metrics. The middleware is added AFTER
-    # SecurityHeadersMiddleware so the response headers layer is
-    # stable (CORS / security headers never see metric-induced
-    # attribute changes). The middleware itself excludes /metrics
-    # from its own counting so a Prometheus scrape loop doesn't
-    # pollute the rate panel.
+    # 请求指标排除 /metrics，避免把 Prometheus 抓取计入请求量。
     app.add_middleware(MetricsMiddleware)
 
     register_exception_handlers(app)
 
     app.include_router(auth_router.router, prefix="/v1")
-    # 持仓诊断：/v1/diagnosis/*。契约见 getrich-design/portfolio-analysis/
-    # 持仓诊断_表与接口设计.md §7.1（该文档写的 /api/v1 前缀与本仓不符，以此处为准）。
+    # 持仓诊断挂载在 /v1/diagnosis。契约见 getrich-design/portfolio-analysis/
+    # 持仓诊断_表与接口设计.md §7.1，实际前缀以此处为准。
     app.include_router(diagnosis_router.router, prefix="/v1")
     app.include_router(user_router.router, prefix="/v1")
     if not settings.web.v1_diagnosis_only:
@@ -212,18 +152,14 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         app.include_router(backtest_sweeps_router.router, prefix="/v1")
         app.include_router(backtest_walk_forwards_router.router, prefix="/v1")
         app.include_router(strategies_router.router, prefix="/v1")
-        # 选股展示：策略列表/详情/标的池走 pick.* 两张表，与择时策略的
-        # /v1/strategies 分开 —— 选股策略 P0 没有业绩数字，混在一起会让
-        # 前端拿到一堆 null 并误以为策略跑输了。
+        # 选股接口读取 pick.*，与提供业绩数据的择时策略接口分开。
         app.include_router(picks_router.strategies_router, prefix="/v1")
         app.include_router(picks_router.picks_router, prefix="/v1")
         app.include_router(signals_router.router, prefix="/v1")
         app.include_router(subscriptions_router.router, prefix="/v1")
         app.include_router(signal_settings_router.router, prefix="/v1")
         app.include_router(payments_router.router, prefix="/v1")
-        # Admin-only backoffice routes (strategy import / preview / commit / history).
-        # All endpoints guarded by ``require_admin`` — see
-        # ``routers/admin_imports.py`` for the per-endpoint contract.
+        # 策略导入接口统一由 require_admin 校验管理员权限。
         app.include_router(admin_imports_router.router, prefix="/v1")
         app.include_router(picks_router.admin_router, prefix="/v1")
 
@@ -233,17 +169,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
     @app.get("/metrics", tags=["meta"])
     async def metrics() -> Response:
-        """Prometheus exposition endpoint (text format).
-
-        Mounted at the un-prefixed ``/metrics`` path (NOT under
-        ``/v1``) so the default ``prometheus.yml`` scrape config
-        ``/metrics`` works out of the box. The endpoint is
-        intentionally NOT auth-protected — Prometheus scrapers
-        don't carry user JWTs. The risk surface is bounded: the
-        payload exposes the metric NAMES + the current counter
-        values, not user data. The endpoint does NOT touch the
-        DB / CH / Redis (it reads the in-process registry).
-        """
+        """供 Prometheus 免鉴权采集，以文本格式返回进程内的指标。"""
         body, content_type = render_metrics()
         return Response(content=body, media_type=content_type)
 
@@ -251,7 +177,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
 
 def __getattr__(name: str) -> FastAPI:
-    """兼容 uvicorn 的 main:app 入口；导入工厂时不加载默认配置。"""
+    """首次访问 main:app 时创建默认应用，兼容 uvicorn 启动入口。"""
     if name != "app":
         raise AttributeError(name)
     application = create_app()

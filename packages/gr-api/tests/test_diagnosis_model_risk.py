@@ -319,6 +319,42 @@ def test_missing_holding_blocks_full_portfolio_metrics_but_not_correlation() -> 
 
 
 @pytest.mark.parametrize(
+    ("ids", "exposures", "missing", "excluded", "reason_code"),
+    [
+        pytest.param([1, 2], {1: [1.0]}, [2], [], "coverage_below_threshold", id="one-positive"),
+        pytest.param([1, 2], {1: [0.0]}, [2], [1], "coverage_below_threshold", id="one-zero"),
+        pytest.param([1, 2], {}, [1, 2], [], "coverage_below_threshold", id="all-missing"),
+        pytest.param(
+            [1, 2], {1: [1.0], 2: [0.0]}, [], [2], "zero_variance", id="filtered-full-coverage"
+        ),
+        pytest.param(
+            [1, 2, 3],
+            {1: [1.0], 2: [0.0]},
+            [3],
+            [2],
+            "coverage_below_threshold",
+            id="filtered-partial-coverage",
+        ),
+    ],
+)
+def test_unavailable_model_correlation_tracks_variance_exclusions(
+    ids: list[int],
+    exposures: dict[int, list[float]],
+    missing: list[int],
+    excluded: list[int],
+    reason_code: str,
+) -> None:
+    model = _model([[0.09]], exposures, dict.fromkeys(exposures, 0.0))
+    r = compute_model_risk(_equal(ids), model, high_threshold=0.7)
+
+    assert r.facts["missing"] == missing
+    assert r.facts["correlation_excluded"] == excluded
+    for metric in (r.correlation, r.average_correlation, r.high_correlation_pairs):
+        assert metric["status"] == "unavailable"
+        assert metric["reason_code"] == reason_code
+
+
+@pytest.mark.parametrize(
     "cov",
     [
         [[0.04, 0.01], [0.0, 0.04]],  # 不对称

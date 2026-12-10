@@ -60,11 +60,11 @@ CREATE INDEX IF NOT EXISTS idx_stock_delisting_raw_sha
 CREATE OR REPLACE FUNCTION diag.lock_replay_write()
 RETURNS VOID LANGUAGE plpgsql AS $$
 BEGIN
-    PERFORM pg_advisory_xact_lock(7342061105);
-    -- 锁后须刷新快照。
+    -- 先校验隔离级别再取锁，避免错误隔离级别阻塞等待后才报错；锁后业务查询须刷新快照。
     IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
         RAISE EXCEPTION 'Replay writes require READ COMMITTED' USING ERRCODE='40001';
     END IF;
+    PERFORM pg_advisory_xact_lock(7342061105);
 END $$;
 
 CREATE OR REPLACE FUNCTION diag.stamp_replay_seal()
@@ -400,7 +400,7 @@ COMMENT ON COLUMN diag.benchmark_version_binding.created_xid IS '创建事务 ID
 COMMENT ON COLUMN finance.dividend.raw_sha256 IS '原件或米筐切片 SHA-256。';
 COMMENT ON COLUMN finance.dividend_coverage.raw_sha256 IS '原件或米筐切片摘要。';
 
-COMMENT ON FUNCTION diag.lock_replay_write() IS '取写锁并校验隔离级别。';
+COMMENT ON FUNCTION diag.lock_replay_write() IS '校验隔离级别并取写锁。';
 COMMENT ON FUNCTION diag.stamp_replay_seal() IS '验父记录并写入事务 ID。';
 COMMENT ON FUNCTION diag.lock_replay_statement() IS '建立写屏障并开启 chunk 事件。';
 COMMENT ON FUNCTION diag.reject_sealed_replay_input() IS '检查旧键、新键是否封存。';

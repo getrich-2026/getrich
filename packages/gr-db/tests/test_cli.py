@@ -9,9 +9,8 @@ The CLI is the entry point for ``python -m gr_db.cli``
 - ``2`` — connection / driver error (could not reach the DB)
 - ``2`` — usage error (no / unknown subcommand)
 
-We test by mocking the executors, the ``psycopg`` and
-``clickhouse_connect`` modules, and ``asyncio.run``. That
-way no real DB is required.
+The tests mock the database drivers and ``run_directory``. The real
+``asyncio.run`` awaits the mock, and the tests require no database.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from gr_db import cli
@@ -272,10 +271,10 @@ def test_run_postgres_success_prints_summary(tmp_path: Path, capsys) -> None:
     with (
         patch.object(cli, "load_postgres") as fake_pg,
         patch.dict("sys.modules", {"psycopg": fake_psycopg}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_pg.return_value = _fake_settings_postgres()
-        fake_asyncio.run.return_value = plan
+        fake_run_directory.return_value = plan
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,
@@ -303,10 +302,10 @@ def test_run_postgres_no_migrations_prints_already_up_to_date(tmp_path: Path, ca
     with (
         patch.object(cli, "load_postgres") as fake_pg,
         patch.dict("sys.modules", {"psycopg": fake_psycopg}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_pg.return_value = _fake_settings_postgres()
-        fake_asyncio.run.return_value = plan
+        fake_run_directory.return_value = plan
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,
@@ -343,10 +342,10 @@ def test_run_postgres_dry_run_prints_dry_run_message(tmp_path: Path, capsys) -> 
     with (
         patch.object(cli, "load_postgres") as fake_pg,
         patch.dict("sys.modules", {"psycopg": fake_psycopg}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_pg.return_value = _fake_settings_postgres()
-        fake_asyncio.run.return_value = plan
+        fake_run_directory.return_value = plan
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,
@@ -354,6 +353,7 @@ def test_run_postgres_dry_run_prints_dry_run_message(tmp_path: Path, capsys) -> 
             dry_run=True,
         )
         rc = cli._run_postgres(args)
+        fake_run_directory.assert_awaited_once_with(tmp_path, ANY, dry_run=True)
 
     assert rc == 0
     captured = capsys.readouterr()
@@ -371,10 +371,10 @@ def test_run_postgres_migration_error_returns_1(tmp_path: Path) -> None:
     with (
         patch.object(cli, "load_postgres") as fake_pg,
         patch.dict("sys.modules", {"psycopg": fake_psycopg}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_pg.return_value = _fake_settings_postgres()
-        fake_asyncio.run.side_effect = MigrationError("table create failed")
+        fake_run_directory.side_effect = MigrationError("table create failed")
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,
@@ -445,10 +445,10 @@ def test_run_clickhouse_success_returns_0(tmp_path: Path, capsys) -> None:
     with (
         patch.object(cli, "load_clickhouse") as fake_ch,
         patch.dict("sys.modules", {"clickhouse_connect": fake_chc}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_ch.return_value = _fake_settings_clickhouse()
-        fake_asyncio.run.return_value = plan
+        fake_run_directory.return_value = plan
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,
@@ -472,10 +472,10 @@ def test_run_clickhouse_no_migrations_prints_up_to_date(tmp_path: Path, capsys) 
     with (
         patch.object(cli, "load_clickhouse") as fake_ch,
         patch.dict("sys.modules", {"clickhouse_connect": fake_chc}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_ch.return_value = _fake_settings_clickhouse()
-        fake_asyncio.run.return_value = plan
+        fake_run_directory.return_value = plan
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,
@@ -507,10 +507,10 @@ def test_run_clickhouse_dry_run(tmp_path: Path, capsys) -> None:
     with (
         patch.object(cli, "load_clickhouse") as fake_ch,
         patch.dict("sys.modules", {"clickhouse_connect": fake_chc}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_ch.return_value = _fake_settings_clickhouse()
-        fake_asyncio.run.return_value = plan
+        fake_run_directory.return_value = plan
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,
@@ -518,6 +518,7 @@ def test_run_clickhouse_dry_run(tmp_path: Path, capsys) -> None:
             dry_run=True,
         )
         rc = cli._run_clickhouse(args)
+        fake_run_directory.assert_awaited_once_with(tmp_path, ANY, dry_run=True)
 
     assert rc == 0
     assert "dry-run complete" in capsys.readouterr().out
@@ -530,10 +531,10 @@ def test_run_clickhouse_migration_error_returns_1(tmp_path: Path) -> None:
     with (
         patch.object(cli, "load_clickhouse") as fake_ch,
         patch.dict("sys.modules", {"clickhouse_connect": fake_chc}),
-        patch("gr_db.cli.asyncio") as fake_asyncio,
+        patch.object(cli, "run_directory", autospec=True) as fake_run_directory,
     ):
         fake_ch.return_value = _fake_settings_clickhouse()
-        fake_asyncio.run.side_effect = MigrationError("DDL failed")
+        fake_run_directory.side_effect = MigrationError("DDL failed")
 
         args = argparse.Namespace(
             migrations_dir=tmp_path,

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import TypeAlias
 
@@ -67,7 +67,7 @@ class PgConnectionPool:
             self._pool = pool
 
     @asynccontextmanager
-    async def connection(self) -> AsyncIterator[DictConnection]:
+    async def connection(self) -> AsyncGenerator[DictConnection, None]:
         """获取一个异步连接（用完自动归还）。"""
         if self._pool is None:
             raise RuntimeError("PgConnectionPool.init() has not been called")
