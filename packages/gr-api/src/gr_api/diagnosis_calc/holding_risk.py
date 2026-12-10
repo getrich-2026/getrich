@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 
 from gr_api.diagnosis_calc.exposure import UNCLASSIFIED
@@ -20,7 +20,6 @@ from gr_api.diagnosis_calc.weights import WEIGHT_UNITS, quantize_weights, snapsh
 _INDUSTRY_RECONCILE_TOL = Decimal("1e-5")
 #: 完整组合逐股风险贡献份额的守恒容差（允许单股为负或超过 1，但全组合之和须约等于 1）。
 _RISK_SHARE_SUM_TOL = Decimal("1e-4")
-_ZERO_GAP_EPS = Decimal("1e-6")
 _WEIGHT_UNITS_DEC = Decimal(WEIGHT_UNITS)
 
 
@@ -92,6 +91,14 @@ def _format_pct(value: Decimal) -> str:
     return f"{value * Decimal(100):.1f}%"
 
 
+def _display_pp(gap: Decimal) -> Decimal:
+    pp = gap * Decimal(100)
+    with localcontext() as context:
+        # 为极大的有限差值保留全部整数位和一位小数。
+        context.prec = max(context.prec, pp.adjusted() + 2)
+        return pp.quantize(Decimal("0.1"))
+
+
 def _build_headline(stock_rows: list[tuple[dict[str, Any], Decimal, Decimal, Decimal]]) -> str:
     """用实际结果生成平实的首屏发现文字（批次 A §2）。"""
     if len(stock_rows) == 1:
@@ -100,19 +107,23 @@ def _build_headline(stock_rows: list[tuple[dict[str, Any], Decimal, Decimal, Dec
             f"{row['name']}（{row['symbol']}）是本方案唯一有效持仓，"
             f"模型采用的资金权重为 {_format_pct(cap)}，风险贡献份额为 {_format_pct(risk)}。"
         )
-    if all(abs(gap) < _ZERO_GAP_EPS for _, _, _, gap in stock_rows):
-        return "本方案各持仓的风险贡献份额与模型采用的资金权重基本一致。"
-    top_row, cap, risk, gap = stock_rows[0]
-    gap_pp = gap * Decimal(100)
-    if gap > 0:
+    row, cap, risk, gap = stock_rows[0]
+    display_pp = _display_pp(gap)
+    if display_pp > 0:
         return (
-            f"{top_row['name']}（{top_row['symbol']}）占这篮子股票模型采用资金的 "
+            f"{row['name']}（{row['symbol']}）占这篮子股票模型采用资金的 "
             f"{_format_pct(cap)}，模型估计它贡献了 {_format_pct(risk)} 的组合波动风险，"
-            f"高出仓位 {gap_pp:.1f} 个百分点。"
+            f"高出仓位 {display_pp:.1f} 个百分点。"
         )
+    if display_pp == 0:
+        # 原始差值已降序排列，首尾舍入都为零时，其余行也为零。
+        row, cap, risk, gap = stock_rows[-1]
+        display_pp = _display_pp(gap)
+        if display_pp == 0:
+            return "本方案各持仓的风险贡献份额与模型采用的资金权重基本一致。"
     return (
-        f"{top_row['name']}（{top_row['symbol']}）占模型采用资金的 {_format_pct(cap)}，"
-        f"模型估计其风险贡献份额为 {_format_pct(risk)}（差值 {gap_pp:+.1f} 个百分点）。"
+        f"{row['name']}（{row['symbol']}）占模型采用资金的 {_format_pct(cap)}，"
+        f"模型估计其风险贡献份额为 {_format_pct(risk)}（差值 {display_pp:+.1f} 个百分点）。"
     )
 
 
@@ -469,11 +480,33 @@ def compute_holding_risk_comparison(
     parsed_ratios: dict[int, Decimal] = {}
     for raw_k, raw_v in ratio_values.items():
         try:
-            iid = int(raw_k)
-        except (TypeError, ValueError):
+            iid = int(raw_k) if isinstance(raw_k, str) else raw_k
+        except ValueError:
+            iid = None
+        if (
+            not isinstance(iid, int)
+            or isinstance(iid, bool)
+            or (isinstance(raw_k, str) and raw_k != str(iid))
+        ):
             return _unavailable_pair(
                 "data_not_validated",
                 "逐股风险贡献占比包含非法证券标识，已停算仓位与风险对照。",
+                quantized_zero_count=len(quantized_zero_ids),
+                quantized_zero_weight=zero_weight_str,
+                meta=meta,
+            )
+        if iid in parsed_ratios:
+            return _unavailable_pair(
+                "data_not_validated",
+                "逐股风险贡献占比包含重复证券标识，已停算仓位与风险对照。",
+                quantized_zero_count=len(quantized_zero_ids),
+                quantized_zero_weight=zero_weight_str,
+                meta=meta,
+            )
+        if isinstance(raw_v, bool):
+            return _unavailable_pair(
+                "data_not_validated",
+                "逐股风险贡献占比包含布尔值，已停算仓位与风险对照。",
                 quantized_zero_count=len(quantized_zero_ids),
                 quantized_zero_weight=zero_weight_str,
                 meta=meta,

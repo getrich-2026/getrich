@@ -54,7 +54,7 @@ def _make_section_a(
 
 
 def _make_section_b(
-    ratios: dict[str, float] | None,
+    ratios: dict[Any, float] | None,
     *,
     ratio_metric: dict[str, Any] | None = None,
     calibrated: bool = False,
@@ -98,6 +98,24 @@ def _make_section_b(
             "risk_contribution_ratio": ratio_metric,
         },
     }
+
+
+@pytest.fixture
+def two_stock_inputs() -> tuple[dict[str, Any], dict[str, Any]]:
+    plan = normalize_plan(
+        [
+            InputRow(
+                0, "600519.SH", Decimal("50"), "600519.SH", _make_instrument(1, "600519.SH", "甲")
+            ),
+            InputRow(
+                1, "600036.SH", Decimal("50"), "600036.SH", _make_instrument(2, "600036.SH", "乙")
+            ),
+        ]
+    )
+    section_a = _make_section_a(
+        {"1": _make_fact("A", "甲业"), "2": _make_fact("B", "乙业")}, {"A": 0.5, "B": 0.5}
+    )
+    return plan.summary, section_a
 
 
 def test_three_stock_signed_acceptance_example() -> None:
@@ -216,6 +234,122 @@ def test_single_stock_all_equal_and_negative_contribution_headlines() -> None:
     assert res_hedge["stocks"]["value"][0]["risk_share"] == pytest.approx(1.2)
     assert res_hedge["stocks"]["value"][1]["risk_share"] == pytest.approx(-0.2)
     assert res_hedge["stocks"]["value"][1]["risk_share_minus_weight"] == pytest.approx(-0.7)
+
+
+@pytest.mark.parametrize(
+    ("ratios", "gaps", "headline"),
+    [
+        pytest.param(
+            {"1": 0.50001, "2": 0.49999}, (0.00001, -0.00001), None, id="50-vs-50-001-percent"
+        ),
+        pytest.param({"1": 0.5004, "2": 0.4996}, (0.0004, -0.0004), None, id="plus-minus-0-04pp"),
+        pytest.param({"1": 0.49995, "2": 0.49995}, (-0.00005, -0.00005), None, id="all-negative"),
+        pytest.param(
+            {1: 0.501, 2: 0.499}, (0.001, -0.001), "高出仓位 0.1 个百分点。", id="positive-0-1pp"
+        ),
+        pytest.param(
+            {"1": 10**26, "2": 1 - 10**26},
+            (1e26, -1e26),
+            f"高出仓位 {10**28 - 50}.0 个百分点。",
+            id="large-finite-gaps",
+        ),
+    ],
+)
+def test_headline_uses_display_precision_and_keeps_raw_stock_values(
+    two_stock_inputs: tuple[dict[str, Any], dict[str, Any]],
+    ratios: dict[Any, float],
+    gaps: tuple[float, float],
+    headline: str | None,
+) -> None:
+    plan_input, section_a = two_stock_inputs
+    res = compute_holding_risk_comparison(
+        plan_input=plan_input,
+        section_a=section_a,
+        section_b=_make_section_b(ratios, calibrated=True),
+        declared_metrics=ADMITTED,
+    )
+
+    assert res["stocks"]["status"] == "ok"
+    stocks = res["stocks"]["value"]
+    expected_risk_shares = sorted(map(float, ratios.values()), reverse=True)
+    assert [row["capital_weight"] for row in stocks] == [0.5, 0.5]
+    assert [row["risk_share"] for row in stocks] == expected_risk_shares
+    assert [row["risk_share_minus_weight"] for row in stocks] == list(gaps)
+    if headline is None:
+        assert res["headline"] == "本方案各持仓的风险贡献份额与模型采用的资金权重基本一致。"
+    else:
+        assert res["headline"].endswith(headline)
+
+
+def test_headline_focuses_last_stock_when_first_rounds_to_zero() -> None:
+    plan = normalize_plan(
+        [
+            InputRow(
+                0, "600519.SH", Decimal("40"), "600519.SH", _make_instrument(1, "600519.SH", "甲")
+            ),
+            InputRow(
+                1, "600036.SH", Decimal("35"), "600036.SH", _make_instrument(2, "600036.SH", "乙")
+            ),
+            InputRow(
+                2, "000333.SZ", Decimal("25"), "000333.SZ", _make_instrument(3, "000333.SZ", "丙")
+            ),
+        ]
+    )
+    res = compute_holding_risk_comparison(
+        plan_input=plan.summary,
+        section_a=_make_section_a(
+            {"1": _make_fact("A"), "2": _make_fact("B"), "3": _make_fact("C")},
+            {"A": 0.4, "B": 0.35, "C": 0.25},
+        ),
+        section_b=_make_section_b({"1": 0.4004, "2": 0.3504, "3": 0.2492}, calibrated=True),
+        declared_metrics=ADMITTED,
+    )
+
+    assert res["stocks"]["status"] == "ok"
+    stocks = res["stocks"]["value"]
+    assert [row["instrument_id"] for row in stocks] == [2, 1, 3]
+    assert [row["risk_share_minus_weight"] for row in stocks] == [0.0004, 0.0004, -0.0008]
+    assert res["headline"] == (
+        "丙（000333.SZ）占模型采用资金的 25.0%，"
+        "模型估计其风险贡献份额为 24.9%（差值 -0.1 个百分点）。"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ratios", "reason"),
+    [
+        pytest.param({"1": 0.9, "01": 0.5, "2": 0.5}, "非法证券标识", id="leading-zero-alias"),
+        pytest.param({"1": 0.5, " 1 ": 0.5}, "非法证券标识", id="whitespace-alias"),
+        pytest.param({"1": 0.5, "+1": 0.5}, "非法证券标识", id="plus-sign-alias"),
+        pytest.param({1: 0.9, "1": 0.5, "2": 0.5}, "重复证券标识", id="integer-string-duplicate"),
+        pytest.param({"01": 0.5, "2": 0.5}, "非法证券标识", id="leading-zero"),
+        pytest.param({"1_0": 0.5, "2": 0.5}, "非法证券标识", id="underscore"),
+        pytest.param({"１": 0.5, "2": 0.5}, "非法证券标识", id="non-ascii-digit"),
+        pytest.param({"invalid": 0.5, "2": 0.5}, "非法证券标识", id="non-integer-string"),
+        pytest.param({1.0: 0.5, "2": 0.5}, "非法证券标识", id="float-key"),
+        pytest.param({True: 0.5, "2": 0.5}, "非法证券标识", id="bool-key"),
+        pytest.param({"1": True, "2": 0.0}, "布尔值", id="true-value"),
+        pytest.param({"1": False, "2": 1.0}, "布尔值", id="false-value"),
+    ],
+)
+def test_invalid_risk_ratio_entries_block_comparison(
+    two_stock_inputs: tuple[dict[str, Any], dict[str, Any]],
+    ratios: dict[Any, float],
+    reason: str,
+) -> None:
+    plan_input, section_a = two_stock_inputs
+    res = compute_holding_risk_comparison(
+        plan_input=plan_input,
+        section_a=section_a,
+        section_b=_make_section_b(ratios, calibrated=True),
+        declared_metrics=ADMITTED,
+    )
+
+    assert res["headline"] is None
+    for key in ("stocks", "industries"):
+        assert res[key]["status"] == "unavailable"
+        assert res[key]["reason_code"] == "data_not_validated"
+        assert reason in res[key]["reason"]
 
 
 def test_duplicate_holdings_155x3_vs_1071_matches_snapshot_quantization_and_rejects_tamper() -> (
