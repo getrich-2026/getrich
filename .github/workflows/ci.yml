@@ -183,7 +183,8 @@ jobs:
       PG_PORT: "5432"
       PG_USER: quant
       PG_PASSWORD: testpass
-      PG_DB: getrich
+      # 回放 DDL 用例要求隔离测试库使用 getrich_diag_ 前缀。
+      PG_DB: getrich_diag_ci
       CLICKHOUSE_HOST: localhost
       CLICKHOUSE_PORT: "8123"
       CLICKHOUSE_USER: default
@@ -207,7 +208,7 @@ jobs:
         run: |
           docker run -d --name postgres \
             --mount type=tmpfs,destination=/var/lib/postgresql \
-            -e POSTGRES_USER=quant -e POSTGRES_PASSWORD=testpass -e POSTGRES_DB=getrich \
+            -e POSTGRES_USER=quant -e POSTGRES_PASSWORD=testpass -e POSTGRES_DB="$PG_DB" \
             -p 5432:5432 "$TIMESCALE_IMAGE" \
             -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
             > "$RUNNER_TEMP/postgres.log" 2>&1 &
@@ -236,7 +237,7 @@ jobs:
       - name: Wait for PostgreSQL
         if: matrix.shard == 'others'
         run: |
-          timeout 120 bash -c 'until docker exec postgres pg_isready -h 127.0.0.1 -U quant -d getrich -q 2>/dev/null; do sleep 0.5; done' || {
+          timeout 120 bash -c 'until docker exec postgres pg_isready -h 127.0.0.1 -U quant -d "$PG_DB" -q 2>/dev/null; do sleep 0.5; done' || {
             cat "$RUNNER_TEMP/postgres.log"
             docker logs postgres || true
             exit 1
