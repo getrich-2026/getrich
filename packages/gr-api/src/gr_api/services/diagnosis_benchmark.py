@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import date
+from types import MappingProxyType
 from typing import Literal
 
 from gr_data.common.benchmark import benchmark_version
 from gr_data.db import DictConnection
+
+
+BenchmarkCacheKey = tuple[int | None, str | None, str | None, bool]
 
 
 @dataclass(frozen=True)
@@ -23,23 +28,37 @@ class BenchmarkReadResult:
     reason: str | None = None
 
 
-async def read_benchmark(
+_EMPTY_RETURNS: Mapping[date, float] = MappingProxyType({})
+
+
+@dataclass(frozen=True)
+class VerifiedBenchmark:
+    """已核验整版内容哈希与发布绑定的全收益基准，可在同快照内按多窗口复用切片。"""
+
+    status: Literal["ok", "benchmark_missing", "data_not_validated"]
+    symbol: str | None
+    name: str | None
+    version: str | None
+    returns: Mapping[date, float]
+    reason: str | None = None
+
+
+async def load_verified_benchmark(
     db: DictConnection,
     instrument_id: int | None,
     version: str | None,
-    window: tuple[date, date],
     *,
     data_version_id: str | None = None,
     require_binding: bool = False,
-) -> BenchmarkReadResult:
-    """校验整个全收益基准版本内容后返回身份与闭区间日简单收益。"""
+) -> VerifiedBenchmark:
+    """读取并校验完整全收益基准版本内容与发布绑定，不做日期窗口切片。"""
     if instrument_id is None or not version:
-        return BenchmarkReadResult(
+        return VerifiedBenchmark(
             status="benchmark_missing",
             symbol=None,
             name=None,
             version=None,
-            returns={},
+            returns=_EMPTY_RETURNS,
             reason="未选择或缺少已准入的全收益基准。",
         )
     bound = not require_binding
@@ -73,12 +92,12 @@ async def read_benchmark(
     if not bound or not rows or benchmark_version(rows[0]["symbol"], values) != expected:
         symbol = str(rows[0]["symbol"]) if rows else None
         raw_name = rows[0].get("name") if rows else None
-        return BenchmarkReadResult(
+        return VerifiedBenchmark(
             status="data_not_validated",
             symbol=symbol,
             name=(str(raw_name) if raw_name else symbol),
             version=version,
-            returns={},
+            returns=_EMPTY_RETURNS,
             reason="已绑定的全收益基准版本记录缺失或整版内容哈希校验未通过。",
         )
     symbol = str(rows[0]["symbol"])
@@ -86,15 +105,65 @@ async def read_benchmark(
     name = str(raw_name).strip() if raw_name else symbol
     if not name:
         name = symbol
-    return BenchmarkReadResult(
+    return VerifiedBenchmark(
         status="ok",
         symbol=symbol,
         name=name,
         version=version,
+        returns=MappingProxyType({day: float(value) for day, value in values.items()}),
+    )
+
+
+def slice_benchmark(verified: VerifiedBenchmark, window: tuple[date, date]) -> BenchmarkReadResult:
+    """将已核验的整版全收益基准按闭区间切片为单次窗口结果。"""
+    if verified.status != "ok":
+        return BenchmarkReadResult(
+            status=verified.status,
+            symbol=verified.symbol,
+            name=verified.name,
+            version=verified.version,
+            returns={},
+            reason=verified.reason,
+        )
+    return BenchmarkReadResult(
+        status="ok",
+        symbol=verified.symbol,
+        name=verified.name,
+        version=verified.version,
         returns={
-            day: float(value) for day, value in values.items() if window[0] <= day <= window[1]
+            day: value for day, value in verified.returns.items() if window[0] <= day <= window[1]
         },
     )
+
+
+async def read_benchmark(
+    db: DictConnection,
+    instrument_id: int | None,
+    version: str | None,
+    window: tuple[date, date],
+    *,
+    data_version_id: str | None = None,
+    require_binding: bool = False,
+    cache: MutableMapping[BenchmarkCacheKey, VerifiedBenchmark] | None = None,
+) -> BenchmarkReadResult:
+    """校验整个全收益基准版本内容后返回身份与闭区间日简单收益。
+
+    传入同一次只读快照内的 ``cache`` 时，相同基准身份与绑定要求只读取和哈希一次，
+    各调用方按自身日期窗口独立切片。
+    """
+    key: BenchmarkCacheKey = (instrument_id, version, data_version_id, require_binding)
+    verified = cache.get(key) if cache is not None else None
+    if verified is None:
+        verified = await load_verified_benchmark(
+            db,
+            instrument_id,
+            version,
+            data_version_id=data_version_id,
+            require_binding=require_binding,
+        )
+        if cache is not None:
+            cache[key] = verified
+    return slice_benchmark(verified, window)
 
 
 # 逐股 Beta 与 C 区使用同一个版本校验与状态契约。

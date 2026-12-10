@@ -68,24 +68,32 @@ class RiskModelInputs:
     style_factors: frozenset[str] = field(default_factory=frozenset)
 
 
-def validated_factor_covariance(model: RiskModelInputs) -> Matrix:
-    """检查维度、有限、对称与半正定，返回对称化后的因子协方差。
-
-    Raises:
-        ModelInputError: 任一检查不通过。
-    """
-    cov = np.asarray(model.factor_covariance, dtype=float)
-    k = len(model.factor_codes)
+def _check_factor_covariance_structure(factor_codes: Sequence[str], raw_cov: Any) -> Matrix:
+    """校验因子协方差维度、因子代码唯一性、有限性与对称性（O(K²)，不含特征值分解）。"""
+    try:
+        cov = np.asarray(raw_cov, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ModelInputError("factor covariance cannot be converted to float array") from exc
+    k = len(factor_codes)
     if k == 0 or cov.shape != (k, k):
         raise ModelInputError("factor covariance shape does not match factor codes")
-    if len(set(model.factor_codes)) != k:
+    if len(set(factor_codes)) != k:
         raise ModelInputError("factor codes must be unique")
     if not np.isfinite(cov).all():
         raise ModelInputError("factor covariance must be finite")
     scale = float(np.abs(cov).max()) or 1.0
     if float(np.abs(cov - cov.T).max()) > SYMMETRY_TOL * scale:
         raise ModelInputError("factor covariance must be symmetric")
-    cov = (cov + cov.T) / 2
+    return (cov + cov.T) / 2
+
+
+def validated_factor_covariance(model: RiskModelInputs) -> Matrix:
+    """检查维度、有限、对称与半正定，返回对称化后的因子协方差。
+
+    Raises:
+        ModelInputError: 任一检查不通过。
+    """
+    cov = _check_factor_covariance_structure(model.factor_codes, model.factor_covariance)
     eig = np.linalg.eigvalsh(cov)
     if float(eig.min()) < -PSD_TOL * max(float(eig.max()), 0.0):
         raise ModelInputError("factor covariance must be positive semidefinite")
@@ -122,15 +130,22 @@ def minimum_torsion(covariance: Matrix) -> Matrix:
         raise ModelInputError("every factor must have positive variance")
     corr = covariance / np.outer(sigma, sigma)
     corr = (corr + corr.T) / 2
-    if float(np.linalg.eigvalsh(corr).min()) <= SINGULAR_TOL:
+    values, vectors = np.linalg.eigh(corr)
+    if float(values.min()) <= SINGULAR_TOL:
         raise ModelInputError("factor correlation is singular; cannot orthogonalize")
-    c_half = _sym_sqrt(corr)
+    roots = np.sqrt(values)
+    c_half = (vectors * roots) @ vectors.T
+    c_inv_half = (vectors * (1.0 / roots)) @ vectors.T
     d = np.ones(len(sigma))
     previous: Matrix | None = None
     pi = np.diag(d)
     for _ in range(TORSION_MAX_ITER):
-        dcd = (d[:, None] * corr) * d[None, :]
-        q = _sym_sqrt(dcd, inverse=True) @ (d[:, None] * c_half)
+        if previous is None:
+            # 首次迭代 d 全为 1，dcd 恒等于 corr，直接复用已分解的 c_inv_half。
+            q = c_inv_half @ c_half
+        else:
+            dcd = (d[:, None] * corr) * d[None, :]
+            q = _sym_sqrt(dcd, inverse=True) @ (d[:, None] * c_half)
         d = np.diag(q @ c_half).copy()
         pi = d[:, None] * q
         if previous is not None:
@@ -142,7 +157,7 @@ def minimum_torsion(covariance: Matrix) -> Matrix:
         previous = pi
     else:
         raise ModelInputError("minimum torsion did not converge")
-    a = pi @ _sym_sqrt(corr, inverse=True)
+    a = pi @ c_inv_half
     return (sigma[:, None] * a) / sigma[None, :]
 
 
@@ -161,12 +176,20 @@ def risk_sources(
     specific_var: Matrix,
     factor_codes: Sequence[str],
     instrument_ids: Sequence[int],
+    *,
+    portfolio_exposure: Matrix | None = None,
 ) -> RiskSources:
     """组合因子暴露经最小扭转转换后拆成正交风险源，加上逐股特质风险源。
 
     暴露必须同时转换为 ``ẽ = t⁻ᵀ e``：只对角化协方差而沿用原暴露，方差合计会偏离组合方差。
     """
-    e = exposures.T @ weights
+    e = (
+        exposures.T @ weights
+        if portfolio_exposure is None
+        else np.asarray(portfolio_exposure, dtype=float)
+    )
+    if e.shape != (len(factor_codes),) or not np.isfinite(e).all():
+        raise ModelInputError("portfolio exposure shape or values are invalid")
     t = minimum_torsion(factor_cov)
     e_tilde = np.linalg.solve(t.T, e)
     var_tilde = np.diag(t @ factor_cov @ t.T)
@@ -220,6 +243,7 @@ def compute_model_risk(
     *,
     high_threshold: float,
     include_risk_sources: bool = True,
+    validated_factor_cov: Matrix | None = None,
 ) -> ModelRiskResult:
     """在已识别子集的计算权重上计算全部模型口径指标。
 
@@ -228,17 +252,23 @@ def compute_model_risk(
         model: 同一模型、日期、版本的风险截面。
         high_threshold: 模型相关性的高相关阈值（严格大于，一期 0.7）。
         include_risk_sources: 是否计算L4风险源；仅准入RC/L3时关闭。
+        validated_factor_cov: 调用方已通过 ``validated_factor_covariance`` 校验并对称化的
+            因子协方差；为 ``None`` 时在此完整校验。
 
     Returns:
         完整组合模型指标要求全部正权重持仓的暴露与特质方差都有效（PA-13）；否则这些指标
         不可用，模型相关性只在有数据的股票上计算并标降级。输入矩阵异常时全部不可用。
     """
     facts: dict[str, Any] = {"missing": [], "negative_contribution": False}
+    k = len(model.factor_codes)
     try:
-        factor_cov = validated_factor_covariance(model)
+        factor_cov = (
+            _check_factor_covariance_structure(model.factor_codes, validated_factor_cov)
+            if validated_factor_cov is not None
+            else validated_factor_covariance(model)
+        )
     except ModelInputError as exc:
         return _all_unavailable("data_not_validated", f"风险模型输入未通过检查：{exc}。", facts)
-    k = len(model.factor_codes)
 
     def usable(iid: int) -> bool:
         x = model.exposures.get(iid)
@@ -254,7 +284,8 @@ def compute_model_risk(
 
     ids = [iid for iid, w in holdings if w > 0]
     covered = [iid for iid in ids if usable(iid)]
-    missing = [iid for iid in ids if iid not in set(covered)]
+    covered_set = set(covered)
+    missing = [iid for iid in ids if iid not in covered_set]
     facts["missing"] = missing
     weight_of = dict(holdings)
     covered_weight = sum(weight_of[i] for i in covered)
@@ -295,16 +326,21 @@ def compute_model_risk(
     w = np.array([weight_of[i] for i in ids], dtype=float)
     b = np.array([model.exposures[i] for i in ids], dtype=float)
     spec = np.array([model.specific_variance[i] for i in ids], dtype=float)
-    sigma_w = b @ (factor_cov @ (b.T @ w)) + spec * w
+    portfolio_exposure = b.T @ w
+    sigma_w = b @ (factor_cov @ portfolio_exposure) + spec * w
     variance = float(w @ sigma_w)
-    if variance < 0 and abs(variance) > PSD_TOL * float(np.abs(sigma_w).sum()):
-        return _all_unavailable("data_not_validated", "组合模型方差为负，模型输入异常。", facts)
+    if not math.isfinite(variance) or (
+        variance < 0 and abs(variance) > PSD_TOL * float(np.abs(sigma_w).sum())
+    ):
+        return _all_unavailable(
+            "data_not_validated", "组合模型方差为负或非有限，模型输入异常。", facts
+        )
     variance = max(variance, 0.0)
     vol = math.sqrt(variance)
 
     style = {
         code: float(value)
-        for code, value in zip(model.factor_codes, b.T @ w, strict=True)
+        for code, value in zip(model.factor_codes, portfolio_exposure, strict=True)
         if code in model.style_factors
     }
     style_metric = (
@@ -347,7 +383,15 @@ def compute_model_risk(
         )
     else:
         try:
-            sources = risk_sources(w, b, factor_cov, spec, model.factor_codes, ids)
+            sources = risk_sources(
+                w,
+                b,
+                factor_cov,
+                spec,
+                model.factor_codes,
+                ids,
+                portfolio_exposure=portfolio_exposure,
+            )
             total = float(sources.variances.sum())
             if abs(total - variance) > CONSERVATION_TOL * variance:
                 raise ModelInputError("risk source variances do not sum to portfolio variance")

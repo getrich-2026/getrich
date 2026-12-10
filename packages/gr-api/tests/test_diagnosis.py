@@ -804,3 +804,69 @@ async def test_replay_publication_requires_explicit_delisting_membership(dates: 
             }
         )
     assert caught.value.http_status == 503
+
+
+@pytest.mark.anyio
+async def test_compute_history_reuses_daily_returns_only_when_windows_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B、D 区窗口相同时只算一次日收益，不同窗口各自按区间计算且结果一致。"""
+    from gr_api.diagnosis_calc.history import DailyObservation
+
+    cal = sorted(CALENDAR)[-130:]
+    obs: dict[int, dict[date, DailyObservation]] = {}
+    for iid, step in ((1, 0.002), (2, 0.003), (3, -0.001)):
+        price = 10.0
+        series: dict[date, DailyObservation] = {}
+        for idx, day in enumerate(cal):
+            if idx:
+                price *= 1.0 + step * (1 if idx % 2 else -0.5)
+            series[day] = DailyObservation(status="NORMAL", adj_close=Decimal(str(price)))
+        obs[iid] = series
+
+    async def previous(_db, first):
+        idx = cal.index(first)
+        return cal[idx - 1] if idx > 0 else first
+
+    async def load(_db, ids, *, start, end):
+        return {i: cal for i in ids}, {i: obs[i] for i in ids}
+
+    calls = 0
+    real_daily_returns = svc.daily_returns
+
+    def counted_daily_returns(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_daily_returns(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_trading_day_before", previous)
+    monkeypatch.setattr(svc, "_fetch_daily_observations", load)
+    monkeypatch.setattr(svc, "daily_returns", counted_daily_returns)
+
+    same_window = {"start": cal[1].isoformat(), "end": cal[-1].isoformat()}
+    same_opts: dict[str, Any] = {
+        "correlation_window": same_window,
+        "beta_window": same_window,
+        "benchmark_instrument_id": None,
+        "benchmark_version": None,
+    }
+    risk_same, struct_same, facts_same = await svc._compute_history(
+        fake_db([]), [1, 2, 3], params={}, options=same_opts
+    )
+    assert calls == 3
+    assert struct_same["correlation"]["by_method"]["historical"]["status"] == "ok"
+    assert facts_same["correlation_sample_count"] == 129
+    assert len(risk_same["instrument_betas"]["value"]) == 3
+
+    calls = 0
+    diff_opts: dict[str, Any] = {
+        "correlation_window": {"start": cal[5].isoformat(), "end": cal[-1].isoformat()},
+        "beta_window": same_window,
+        "benchmark_instrument_id": None,
+        "benchmark_version": None,
+    }
+    _, _, facts_diff = await svc._compute_history(
+        fake_db([]), [1, 2, 3], params={}, options=diff_opts
+    )
+    assert calls == 6
+    assert facts_diff["correlation_sample_count"] == 125

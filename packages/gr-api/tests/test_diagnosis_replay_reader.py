@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -646,3 +647,296 @@ async def test_v2_explicit_dates_report_first_common_open_and_listing_ties(is_ip
     for issue in error.value.issues:
         assert str(first_open) in issue["message"]
         assert ("[23, 24]" if is_ipo else "[]") in issue["message"]
+
+
+@pytest.mark.anyio
+async def test_replay_snapshot_caches_trading_calendar_per_exchange_and_checks_mismatch() -> None:
+    """同一次回放中 3 只深市 + 1 只沪市股仅查询 2 次日历，且仍校验跨交易所一致。"""
+    stocks = [
+        {"instrument_id": 1, "symbol": "000001.SZ", "exchange": "XSHE"},
+        {"instrument_id": 2, "symbol": "000002.SZ", "exchange": "XSHE"},
+        {"instrument_id": 3, "symbol": "000003.SZ", "exchange": "XSHE"},
+        {"instrument_id": 4, "symbol": "600000.SH", "exchange": "XSHG"},
+    ]
+    weights = {s["symbol"]: Decimal("0.25") for s in stocks}
+    cal_queries: list[tuple[Any, ...]] = []
+
+    def make_db(*, mismatch_xshg: bool = False):
+        def cal_handler(params):
+            cal_queries.append(params)
+            # 跨交易所不一致用例：保留相同的起止日与连续 prev 链，仅中间缺少一天，
+            # 以确保真正命中 `calendar is not None and days != calendar` 分支。
+            cal_days = [DAYS[0], DAYS[-1]] if mismatch_xshg and params[0] == "XSHG" else DAYS
+            return [
+                {
+                    "trading_day": day,
+                    "prev_trading_day": cal_days[i - 1] if i else date(2026, 11, 16),
+                    "next_trading_day": cal_days[i + 1] if i + 1 < len(cal_days) else None,
+                }
+                for i, day in enumerate(cal_days)
+            ]
+
+        return fake_db(
+            [
+                (
+                    "FROM meta.instruments i",
+                    lambda _: [
+                        {
+                            **s,
+                            "list_date": date(1991, 1, 1),
+                            "metadata_delist_date": None,
+                            "delist_date": None,
+                            "through_date": DAYS[-1],
+                            "raw_sha256": "0" * 64,
+                        }
+                        for s in stocks
+                    ],
+                ),
+                ("FROM meta.trading_calendar", cal_handler),
+                ("SELECT * FROM finance.dividend", lambda _: []),
+                (
+                    "FROM market.stock_suspend_coverage",
+                    lambda p: [
+                        {
+                            "trading_day": day,
+                            "bar_id": p[0],
+                            "event_count": 0,
+                            "full_suspend": False,
+                            "open": Decimal(10),
+                            "close": Decimal(10 + i),
+                            "price_limit_status": "LIMITED",
+                            "limit_up": Decimal(15),
+                        }
+                        for i, day in enumerate(DAYS)
+                    ],
+                ),
+            ]
+        )
+
+    result = await replay_snapshot(make_db(), weights, DAYS[0], DAYS[-1])
+    assert len(cal_queries) == 2
+    assert [q[0] for q in cal_queries] == ["XSHE", "XSHG"]
+    assert result.points[-1].nav == Decimal("1.2")
+
+    cal_queries.clear()
+    with pytest.raises(ValueError, match="matching complete trading calendars"):
+        await replay_snapshot(make_db(mismatch_xshg=True), weights, DAYS[0], DAYS[-1])
+    assert len(cal_queries) == 2
+
+
+@pytest.mark.anyio
+async def test_read_benchmark_cache_reuses_full_version_verification_across_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一快照缓存内，不同 B/C 窗口共用一次基准查询、绑定校验与整版哈希。"""
+    import gr_api.services.diagnosis_benchmark as bench_mod
+
+    rows = [
+        {"symbol": "H00300.CSI", "name": "沪深300全收益", "dt": DAYS[0], "simple_return": 0.01},
+        {"symbol": "H00300.CSI", "name": "沪深300全收益", "dt": DAYS[1], "simple_return": -0.02},
+        {"symbol": "H00300.CSI", "name": "沪深300全收益", "dt": DAYS[2], "simple_return": 0.03},
+    ]
+    raw_ver = benchmark_version("H00300.CSI", {r["dt"]: r["simple_return"] for r in rows})
+    sealed_ver = raw_ver.removeprefix("tushare-tr-")
+    sql_calls: list[str] = []
+    hash_calls = 0
+    real_hash = bench_mod.benchmark_version
+
+    def counted_hash(*args, **kwargs):
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_hash(*args, **kwargs)
+
+    monkeypatch.setattr(bench_mod, "benchmark_version", counted_hash)
+
+    def on_data(_params):
+        sql_calls.append("data")
+        return rows
+
+    def on_binding(_params):
+        sql_calls.append("binding")
+        return [{"ok": 1}]
+
+    db = fake_db(
+        [
+            ("FROM market.index_total_return_1d", on_data),
+            ("FROM diag.benchmark_version_binding", on_binding),
+        ]
+    )
+    cache: dict[bench_mod.BenchmarkCacheKey, bench_mod.VerifiedBenchmark] = {}
+
+    win_b = await read_benchmark(
+        db,
+        40756,
+        sealed_ver,
+        (DAYS[0], DAYS[1]),
+        data_version_id="dv-1",
+        require_binding=True,
+        cache=cache,
+    )
+    win_c = await read_benchmark(
+        db,
+        40756,
+        sealed_ver,
+        (DAYS[1], DAYS[2]),
+        data_version_id="dv-1",
+        require_binding=True,
+        cache=cache,
+    )
+    assert win_b.status == "ok" and win_b.returns == {DAYS[0]: 0.01, DAYS[1]: -0.02}
+    assert win_c.status == "ok" and win_c.returns == {DAYS[1]: -0.02, DAYS[2]: 0.03}
+    assert sql_calls == ["data", "binding"]
+    assert hash_calls == 1
+
+    # 切换发布版本或绑定要求必须隔离缓存键并重新校验。
+    win_other = await read_benchmark(
+        db,
+        40756,
+        sealed_ver,
+        (DAYS[0], DAYS[2]),
+        data_version_id="dv-2",
+        require_binding=True,
+        cache=cache,
+    )
+    assert win_other.status == "ok" and len(win_other.returns) == 3
+    assert len(sql_calls) == 4
+    assert hash_calls == 2
+
+
+@pytest.mark.anyio
+async def test_compute_plan_shares_verified_benchmark_between_section_b_and_section_c(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一方案内 B 区与 C 区使用不同窗口时，共用一次基准整版读取与哈希。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import gr_api.services.diagnosis_benchmark as bench_mod
+    from gr_api.services import diagnosis_publication as pub, diagnosis_scope
+
+    rows = [
+        {"symbol": "H00300.CSI", "name": "沪深300全收益", "dt": DAYS[0], "simple_return": 0.01},
+        {"symbol": "H00300.CSI", "name": "沪深300全收益", "dt": DAYS[1], "simple_return": -0.02},
+        {"symbol": "H00300.CSI", "name": "沪深300全收益", "dt": DAYS[2], "simple_return": 0.03},
+    ]
+    raw_ver = benchmark_version("H00300.CSI", {r["dt"]: r["simple_return"] for r in rows})
+    sealed_ver = raw_ver.removeprefix("tushare-tr-")
+    sql_calls: list[str] = []
+    hash_calls = 0
+    real_hash = bench_mod.benchmark_version
+
+    def counted_hash(*args, **kwargs):
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_hash(*args, **kwargs)
+
+    monkeypatch.setattr(bench_mod, "benchmark_version", counted_hash)
+    monkeypatch.setattr(svc, "_fetch_category", AsyncMock(return_value={}))
+    monkeypatch.setattr(svc, "_fetch_valuation", AsyncMock(return_value={}))
+    monkeypatch.setattr(svc, "_fetch_annual_roe", AsyncMock(return_value={}))
+    monkeypatch.setattr(svc, "_load_risk_model", AsyncMock(return_value=None))
+    monkeypatch.setattr(svc, "_trading_day_before", AsyncMock(return_value=DAYS[0]))
+    monkeypatch.setattr(
+        svc,
+        "_fetch_daily_observations",
+        AsyncMock(return_value=({1: list(DAYS)}, {1: {}})),
+    )
+    monkeypatch.setattr(svc, "_open_trading_days", AsyncMock(return_value=list(DAYS)))
+
+    def on_data(_params):
+        sql_calls.append("data")
+        return rows
+
+    def on_binding(_params):
+        sql_calls.append("binding")
+        return [{"ok": 1}]
+
+    db = fake_db(
+        [
+            ("FROM market.index_total_return_1d", on_data),
+            ("FROM diag.benchmark_version_binding", on_binding),
+        ]
+    )
+    replay = ReplayResult(
+        points=(
+            ReplayPoint(DAYS[0], Decimal("1.0"), Decimal("0"), Decimal("0")),
+            ReplayPoint(DAYS[1], Decimal("1.02"), Decimal("0"), Decimal("0")),
+            ReplayPoint(DAYS[2], Decimal("1.0506"), Decimal("0"), Decimal("0")),
+        ),
+        stopped_on=None,
+        reason=None,
+        instrument_id=None,
+        limiting_instrument_ids=(),
+    )
+    item = svc.PlanInput(
+        plan_index=0,
+        plan_id="p0",
+        label=None,
+        requested_holdings=[],
+        weight_mode="user",
+        summary={
+            "weight_mode": "user",
+            "holdings": [
+                {
+                    "instrument_id": 1,
+                    "symbol": "000001.SZ",
+                    "normalized_symbol": "000001.SZ",
+                    "status": "resolved",
+                    "input_weight": "1",
+                    "input_share": 1.0,
+                }
+            ],
+            "calculation_holdings": [
+                {"instrument_id": 1, "symbol": "000001.SZ", "calculation_weight": 1.0}
+            ],
+            "unresolved_weight": 0.0,
+        },
+        quantized={1: 100_000_000},
+        base_replay=replay,
+    )
+    options: dict[str, Any] = {
+        "industry_scheme": None,
+        "correlation_window": {"start": DAYS[0].isoformat(), "end": DAYS[2].isoformat()},
+        "beta_window": {"start": DAYS[0].isoformat(), "end": DAYS[1].isoformat()},
+        "benchmark_instrument_id": 40756,
+        "benchmark_version": sealed_ver,
+        "replay_start": DAYS[0].isoformat(),
+        "stats_window": {"start": DAYS[1].isoformat(), "end": DAYS[2].isoformat()},
+    }
+    ctx = pub.PublishedDiagnosticContext(
+        version_id="dv-bench-reuse",
+        as_of_date=DAYS[-1],
+        published_at=datetime(2026, 11, 20, 8, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        version={
+            "contract_version": "diag-publication-v4",
+            "as_of_date": DAYS[-1].isoformat(),
+            "available_options": {
+                "replay": {"version": "pa12-universe-v2"},
+                "publication_scope": {
+                    "scope_type": "security_universe",
+                    "as_of": DAYS[-1].isoformat(),
+                    "model": "v2",
+                    "run_id": "run-1",
+                    "universe_admission_id": "adm-1",
+                    "security_ids": [1],
+                    "security_hash": "a" * 64,
+                    "metrics": sorted(diagnosis_scope.V4_MODEL_METRICS),
+                },
+            },
+        },
+    )
+    token = pub.current.set(ctx)
+    try:
+        payload, _ = await svc._compute_plan(
+            db,
+            item=item,
+            spec={"params": {"history_min_samples": 2}},
+            as_of=DAYS[-1],
+            options=options,
+        )
+    finally:
+        pub.current.reset(token)
+
+    assert payload["section_c"]["status"] == "ready"
+    assert sql_calls == ["data", "binding"]
+    assert hash_calls == 1

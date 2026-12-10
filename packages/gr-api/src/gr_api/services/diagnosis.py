@@ -11,7 +11,7 @@ import json
 import logging
 import re
 from copy import deepcopy
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -68,7 +68,12 @@ from gr_api.services import (
     diagnosis_publication as publication,
     diagnosis_scope,
 )
-from gr_api.services.diagnosis_benchmark import fetch_benchmark_returns, read_benchmark
+from gr_api.services.diagnosis_benchmark import (
+    BenchmarkCacheKey,
+    VerifiedBenchmark,
+    fetch_benchmark_returns,
+    read_benchmark,
+)
 from gr_api.services.diagnosis_replay import (
     REPLAY_DATASETS,
     REPLAY_V2,
@@ -83,8 +88,9 @@ from pydantic import TypeAdapter, ValidationError
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, MutableMapping
 
+    from gr_api.diagnosis_calc.model_risk import Matrix
     from gr_data.db import DictConnection
 
 
@@ -1146,6 +1152,7 @@ class LoadedRiskModel:
     model_date: date
     admission: dict[str, Any] | None = None
     partial_coverage: bool = False
+    validated_covariance: Matrix | None = None
 
 
 async def _load_risk_model(
@@ -1367,9 +1374,10 @@ async def _load_risk_model(
         style_factors=style_factors if style_factors == V2_STYLE_FACTORS else frozenset(),
     )
     try:
-        validated_factor_covariance(inputs)
+        validated_cov = validated_factor_covariance(inputs)
     except ValueError:
         return fail("covariance_invalid")
+    inputs = replace(inputs, factor_covariance=validated_cov)
     if not partial_coverage:
         coverage["covered_weight"] = "1"
         coverage["status"] = "complete"
@@ -1381,20 +1389,30 @@ async def _load_risk_model(
         as_of,
         {**run, "run_id": str(run["run_id"]), "receipt_id": str(run["receipt_id"])},
         partial_coverage=partial_coverage,
+        validated_covariance=validated_cov,
     )
 
 
 def _comparison_vectors(
-    holdings: list[CalcHolding], inputs: RiskModelInputs, portfolio_volatility: float
+    holdings: list[CalcHolding],
+    inputs: RiskModelInputs,
+    portfolio_volatility: float,
+    *,
+    portfolio_exposure: Matrix | None = None,
+    factor_cov_exposure: Matrix | None = None,
 ) -> dict[str, Any]:
     """生成用于调仓前后对比的紧凑模型向量摘要（写入 diagnosis_run.data_quality['model']）。"""
     import numpy as np
 
-    b = sum(
-        (float(h.weight) * inputs.exposures[h.instrument_id] for h in holdings),
-        np.zeros(len(inputs.factor_codes)),
+    b = (
+        sum(
+            (float(h.weight) * inputs.exposures[h.instrument_id] for h in holdings),
+            np.zeros(len(inputs.factor_codes)),
+        )
+        if portfolio_exposure is None
+        else portfolio_exposure
     )
-    g = inputs.factor_covariance @ b
+    g = inputs.factor_covariance @ b if factor_cov_exposure is None else factor_cov_exposure
     return {
         "factor_codes": list(inputs.factor_codes),
         "portfolio_factor_exposure": [float(x) for x in b],
@@ -1469,6 +1487,7 @@ def _scoped_risk(
                 loaded.inputs,
                 high_threshold=high_threshold,
                 include_risk_sources=False,
+                validated_factor_cov=loaded.validated_covariance,
             )
             for field_name in ("correlation", "average_correlation", "high_correlation_pairs"):
                 values[field_name] = _wrap_admitted_metric(
@@ -1492,7 +1511,8 @@ def _scoped_risk(
         (float(h.weight) * loaded.inputs.exposures[h.instrument_id] for h in holdings),
         np.zeros(len(loaded.inputs.factor_codes)),
     )
-    factor = float(b @ loaded.inputs.factor_covariance @ b)
+    g = loaded.inputs.factor_covariance @ b
+    factor = float(b @ g)
     specific = sum(
         float(h.weight) ** 2 * loaded.inputs.specific_variance[h.instrument_id] for h in holdings
     )
@@ -1526,6 +1546,7 @@ def _scoped_risk(
             loaded.inputs,
             high_threshold=high_threshold,
             include_risk_sources=bool(l4_metrics),
+            validated_factor_cov=loaded.validated_covariance,
         )
         for metric in enhanced | l4_metrics:
             values[metric] = _wrap_admitted_metric(
@@ -1559,7 +1580,13 @@ def _scoped_risk(
         "annual_variance": annual,
         "daily_prediction_volatility": math.sqrt(annual / 252),
         "annualization_days": 252,
-        **_comparison_vectors(holdings, loaded.inputs, vol),
+        **_comparison_vectors(
+            holdings,
+            loaded.inputs,
+            vol,
+            portfolio_exposure=b,
+            factor_cov_exposure=g,
+        ),
     }
     return ModelRiskResult(**values, facts=facts)
 
@@ -1571,6 +1598,7 @@ async def _compute_history(
     params: dict[str, Any],
     options: dict[str, Any],
     model: ModelRiskResult | None = None,
+    benchmark_cache: MutableMapping[BenchmarkCacheKey, VerifiedBenchmark] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """模块 B 的逐股历史波动率（PA-20，Beta 区间）与模块 D 的历史相关性（PA-09）。
 
@@ -1610,6 +1638,7 @@ async def _compute_history(
         options.get("benchmark_version"),
         beta_window,
         **_benchmark_binding(),
+        cache=benchmark_cache,
     )
     reference = benchmark.returns
     sensitivities = (
@@ -1627,8 +1656,15 @@ async def _compute_history(
             reason_code="data_not_validated", reason=benchmark.reason or "基准版本未通过校验。"
         )
         sensitivities = {iid: BenchmarkSensitivity(metric, metric) for iid in ids}
+    corr_inputs = (
+        beta_inputs
+        if corr_window == beta_window
+        else {
+            iid: daily_returns(calendars[iid], observations[iid], window=corr_window) for iid in ids
+        }
+    )
     view = correlation_view(
-        {iid: daily_returns(calendars[iid], observations[iid], window=corr_window) for iid in ids},
+        corr_inputs,
         window=corr_window,
         min_samples=min_samples,
         high_threshold=threshold,
@@ -1663,8 +1699,11 @@ async def _compute_plan(
     spec: dict[str, Any],
     as_of: date,
     options: dict[str, Any],
+    benchmark_cache: MutableMapping[BenchmarkCacheKey, VerifiedBenchmark] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """算一个 plan 的纯计算载体与跨用户安全的数据事实。"""
+    if benchmark_cache is None:
+        benchmark_cache = {}
     params: dict[str, Any] = spec["params"]
     holdings = [
         CalcHolding(instrument_id=iid, weight=Decimal(units) / Decimal(WEIGHT_UNITS))
@@ -1728,6 +1767,7 @@ async def _compute_plan(
                 [(h.instrument_id, float(h.weight)) for h in holdings],
                 loaded.inputs,
                 high_threshold=high_threshold,
+                validated_factor_cov=loaded.validated_covariance,
             )
         )
         if loaded is not None
@@ -1742,7 +1782,7 @@ async def _compute_plan(
     ):
         model.facts.update(_comparison_vectors(holdings, loaded.inputs, model.volatility["value"]))
     risk, structure, facts["history"] = await _compute_history(
-        db, ids, params=params, options=options, model=model
+        db, ids, params=params, options=options, model=model, benchmark_cache=benchmark_cache
     )
     identity = coverage.pop("_identity", {})
     model_coverage_ratio = float(
@@ -1930,6 +1970,7 @@ async def _compute_plan(
                         options.get("benchmark_version"),
                         window,
                         **_benchmark_binding(),
+                        cache=benchmark_cache,
                     )
                     open_days = await _open_trading_days(db, window[0], window[1])
                     payload["section_c"] = history_section(
@@ -1959,6 +2000,7 @@ async def _ensure_run(
     as_of: date,
     data_fingerprint: str,
     options: dict[str, Any],
+    benchmark_cache: MutableMapping[BenchmarkCacheKey, VerifiedBenchmark] | None = None,
 ) -> UUID:
     """算一个 plan：命中成功终态就复用，否则现算并落 ``diag.diagnosis_run``。"""
     calc_hash = _calculation_hash(
@@ -1985,7 +2027,14 @@ async def _ensure_run(
     if hit is not None:
         run_id = hit["run_id"]
     else:
-        payload, facts = await _compute_plan(db, item=item, spec=spec, as_of=as_of, options=options)
+        payload, facts = await _compute_plan(
+            db,
+            item=item,
+            spec=spec,
+            as_of=as_of,
+            options=options,
+            benchmark_cache=benchmark_cache,
+        )
         run_id = uuid4()
         # run 行状态只表示计算是否无系统错误地完成；方案级「部分成功」由展示层按
         # 区块可用性合成（§7.4），不写进共享缓存行。
@@ -2193,6 +2242,7 @@ async def _persist_snapshot(
             )
 
     # 每个方案用 savepoint 隔离计算故障，失败终态保留输入且不参与成功缓存。
+    benchmark_cache: dict[BenchmarkCacheKey, VerifiedBenchmark] = {}
     for item in plans:
         try:
             async with db.transaction():
@@ -2204,6 +2254,7 @@ async def _persist_snapshot(
                     as_of=as_of,
                     data_fingerprint=data_fingerprint,
                     options=options,
+                    benchmark_cache=benchmark_cache,
                 )
         except Exception as exc:
             logger.error(

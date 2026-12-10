@@ -463,3 +463,161 @@ def test_report_only_shows_admitted_model_metrics() -> None:
     assert "volatility.forward" in cards
     assert not any(c.startswith(("l3", "l4", "risk_contribution", "marginal")) for c in cards)
     assert not any("L4" in b.get("text", "") or "风险贡献" in b.get("text", "") for b in blocks)
+
+
+def test_validated_factor_cov_skips_revalidation_and_matches_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """内部路径传入已校验协方差时不重复校验且输出逐项一致，直接调用仍做完整校验。"""
+    import gr_api.diagnosis_calc.model_risk as mr
+
+    model, ids = _random_model(11, k=6, n=8)
+    weights = _equal(ids)
+    expected = compute_model_risk(weights, model, high_threshold=0.7)
+    validated = mr.validated_factor_covariance(model)
+
+    def forbidden(_model: RiskModelInputs) -> np.ndarray:
+        raise AssertionError("validated_factor_covariance should not be called again")
+
+    monkeypatch.setattr(mr, "validated_factor_covariance", forbidden)
+    reused = compute_model_risk(weights, model, high_threshold=0.7, validated_factor_cov=validated)
+    assert reused == expected
+
+    # 维度不匹配、非有限、非对称及重复因子代码传入 validated_factor_cov 仍被兜底拒绝。
+    bad_shape = compute_model_risk(
+        weights, model, high_threshold=0.7, validated_factor_cov=np.eye(2)
+    )
+    assert bad_shape.volatility["reason_code"] == "data_not_validated"
+
+    nan_model = _model([[0.04]], {1: [1.0]}, {1: 0.01})
+    nan_res = compute_model_risk(
+        [(1, 1.0)], nan_model, high_threshold=0.7, validated_factor_cov=np.array([[float("nan")]])
+    )
+    assert nan_res.volatility["reason_code"] == "data_not_validated"
+
+    asym_model = _model([[0.04, 0.0], [0.0, 0.04]], {1: [1.0, 0.0]}, {1: 0.01})
+    asym_res = compute_model_risk(
+        [(1, 1.0)],
+        asym_model,
+        high_threshold=0.7,
+        validated_factor_cov=np.array([[0.04, 0.02], [0.0, 0.04]]),
+    )
+    assert asym_res.volatility["reason_code"] == "data_not_validated"
+
+    dup_model = _model([[0.04, 0.0], [0.0, 0.04]], {1: [1.0, 0.5]}, {1: 0.01}, codes=("f1", "f1"))
+    dup_res = compute_model_risk(
+        [(1, 1.0)], dup_model, high_threshold=0.7, validated_factor_cov=np.eye(2) * 0.04
+    )
+    assert dup_res.volatility["reason_code"] == "data_not_validated"
+
+
+def test_minimum_torsion_reuses_single_correlation_eigendecomposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """固定因子相关矩阵仅做一次 eigh 分解，不额外调用 eigvalsh，结果与方差守恒不变。"""
+    model, ids = _random_model(19, k=8, n=12)
+    cov = model.factor_covariance
+    sigma = np.sqrt(np.diag(cov))
+    corr = cov / np.outer(sigma, sigma)
+    corr = (corr + corr.T) / 2
+
+    eigvalsh_calls = 0
+    corr_eigh_calls = 0
+    real_eigh = np.linalg.eigh
+    real_eigvalsh = np.linalg.eigvalsh
+
+    def spy_eigvalsh(a, *args, **kwargs):
+        nonlocal eigvalsh_calls
+        eigvalsh_calls += 1
+        return real_eigvalsh(a, *args, **kwargs)
+
+    def spy_eigh(a, *args, **kwargs):
+        nonlocal corr_eigh_calls
+        if a.shape == corr.shape and np.allclose(a, corr, atol=0.0, rtol=0.0):
+            corr_eigh_calls += 1
+        return real_eigh(a, *args, **kwargs)
+
+    monkeypatch.setattr(np.linalg, "eigvalsh", spy_eigvalsh)
+    monkeypatch.setattr(np.linalg, "eigh", spy_eigh)
+
+    t = minimum_torsion(cov)
+    assert eigvalsh_calls == 0
+    assert corr_eigh_calls == 1
+
+    transformed = t @ cov @ t.T
+    off = transformed - np.diag(np.diag(transformed))
+    assert np.abs(off).max() < 1e-10 * np.abs(transformed).max()
+    res = compute_model_risk(_equal(ids), model, high_threshold=0.7)
+    assert res.l4_effective_count["status"] == "ok"
+
+
+def test_scoped_risk_reuses_validated_covariance_and_exposure_vectors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_scoped_risk 复用已校验协方差与组合暴露向量，并保持原有负方差报错边界。"""
+    from decimal import Decimal
+
+    import gr_api.diagnosis_calc.model_risk as mr
+    from gr_api.diagnosis_calc.exposure import CalcHolding
+    from gr_api.services import diagnosis as svc
+
+    model, ids = _random_model(23, k=5, n=4)
+    validated = mr.validated_factor_covariance(model)
+    holdings = [CalcHolding(i, Decimal("0.25")) for i in ids]
+    admission = {
+        "run_id": "run-1",
+        "receipt_id": "rcpt-1",
+        "calibrated": True,
+        "units_evidence": {"verified": True},
+        "metrics": [
+            "volatility",
+            "annual_variance",
+            "daily_prediction_volatility",
+            "risk_contribution",
+            "risk_contribution_ratio",
+            "marginal_risk_contribution",
+            "l3_effective_count",
+            "l4_effective_count",
+            "l4_market_source_share",
+            "l4_largest_source",
+            "style_exposure",
+            "model_correlation",
+        ],
+    }
+    loaded = svc.LoadedRiskModel(
+        inputs=model,
+        model_id="rq-v2",
+        model_version="v2",
+        model_date=date(2026, 11, 18),
+        admission=admission,
+        validated_covariance=validated,
+    )
+
+    def forbidden(_model: RiskModelInputs) -> np.ndarray:
+        raise AssertionError("validated_factor_covariance should not run inside _scoped_risk")
+
+    monkeypatch.setattr(mr, "validated_factor_covariance", forbidden)
+    scoped = svc._scoped_risk(holdings, loaded, high_threshold=0.7)
+    expected_vectors = svc._comparison_vectors(holdings, model, scoped.volatility["value"])
+    assert scoped.facts["portfolio_factor_exposure"] == pytest.approx(
+        expected_vectors["portfolio_factor_exposure"]
+    )
+    assert scoped.facts["factor_cov_exposure"] == pytest.approx(
+        expected_vectors["factor_cov_exposure"]
+    )
+    assert sum(scoped.risk_contribution["value"].values()) == pytest.approx(
+        scoped.volatility["value"]
+    )
+
+    # 服务层负组合方差仍按既有边界抛出 ValueError（未与计算层容差归零合并）。
+    neg_model = _model([[-1e-12]], {1: [1.0]}, {1: 0.0})
+    neg_loaded = svc.LoadedRiskModel(
+        inputs=neg_model,
+        model_id="rq-v2",
+        model_version="v2",
+        model_date=date(2026, 11, 18),
+        admission=admission,
+        validated_covariance=neg_model.factor_covariance,
+    )
+    with pytest.raises(ValueError, match="invalid portfolio variance"):
+        svc._scoped_risk([CalcHolding(1, Decimal("1"))], neg_loaded, high_threshold=0.7)

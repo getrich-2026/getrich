@@ -406,3 +406,80 @@ def test_coverage_respects_spec_version_thresholds() -> None:
     assert result["hhi"]["status"] == "degraded"
     # 不在任何分组中的指标不套阈值
     assert result["l1_count"]["status"] == "ok"
+
+
+def test_compute_exposure_prepares_bands_once_and_matches_bucket_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """每个方案只校验并构造一次市值/PB 分档边界，分档边界值归较高档且滞后权重准确。"""
+    from datetime import timedelta
+
+    import gr_api.diagnosis_calc.exposure as exp_mod
+
+    prepare_calls = 0
+    real_prepare = exp_mod._prepare_bands
+
+    def counted_prepare(bands):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return real_prepare(bands)
+
+    monkeypatch.setattr(exp_mod, "_prepare_bands", counted_prepare)
+
+    holdings = _holdings(
+        (1, "0.2"),
+        (2, "0.2"),
+        (3, "0.2"),
+        (4, "0.2"),
+        (5, "0.2"),
+    )
+    prev_day = AS_OF - timedelta(days=1)
+    valuation = {
+        1: Valuation(AS_OF, Decimal("5e9"), Decimal("-1")),  # 50 亿 (lt_100), non_positive
+        2: Valuation(AS_OF, Decimal("1e10"), Decimal("1")),  # 100 亿 (100_500), 1_2
+        3: Valuation(prev_day, Decimal("5e10"), Decimal("4")),  # 500 亿 (500_1000), 4_8, lagged
+        4: Valuation(prev_day, Decimal("3e11"), Decimal("8")),  # 3000 亿 (ge_3000), ge_8, lagged
+        5: Valuation(AS_OF, None, None),  # missing_or_invalid
+    }
+    metrics, facts = compute_exposure(
+        holdings,
+        as_of=AS_OF,
+        params=PARAMS,
+        industry_scheme=None,
+        industry={},
+        category={},
+        valuation=valuation,
+    )
+    assert prepare_calls == 2
+    assert metrics["mktcap_distribution"]["value"] == {
+        "lt_100": pytest.approx(0.2),
+        "100_500": pytest.approx(0.2),
+        "500_1000": pytest.approx(0.2),
+        "1000_3000": pytest.approx(0.0),
+        "ge_3000": pytest.approx(0.2),
+        "missing_or_invalid": pytest.approx(0.2),
+    }
+    assert metrics["pb_distribution"]["value"] == {
+        "lt_1": pytest.approx(0.0),
+        "1_2": pytest.approx(0.2),
+        "2_4": pytest.approx(0.0),
+        "4_8": pytest.approx(0.2),
+        "ge_8": pytest.approx(0.2),
+        "non_positive": pytest.approx(0.2),
+        "missing_or_invalid": pytest.approx(0.2),
+    }
+    assert facts["valuation_lagged"] == [3, 4]
+    assert facts["valuation_lagged_weight"] == pytest.approx(0.4)
+
+    # 全缺估值时非法分档参数（无序或非有限）也会在预准备阶段明确拒绝。
+    for bad_bands in ([500, 100], [100, float("nan")]):
+        with pytest.raises(ValueError, match="increasing"):
+            compute_exposure(
+                holdings,
+                as_of=AS_OF,
+                params={**PARAMS, "mktcap_bands_yi": bad_bands},
+                industry_scheme=None,
+                industry={},
+                category={},
+                valuation={},
+            )

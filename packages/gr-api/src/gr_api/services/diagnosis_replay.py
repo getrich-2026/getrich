@@ -171,7 +171,10 @@ async def replay_snapshot(
             raise ValueError("Missing or ambiguous instrument or dividend coverage")
         if data_version_id is not None:
             start, limiting_ids = await _sealed_window(conn, data_version_id, stocks, start, end)
-        calendar = None
+        calendar: list[date] | None = None
+        exchange_calendars: dict[
+            str, tuple[list[date], dict[date, date | None], dict[date, date | None]]
+        ] = {}
         for stock in stocks:
             iid = stock["instrument_id"]
             id_weights[iid] = weights[stock["symbol"]]
@@ -226,27 +229,37 @@ async def replay_snapshot(
                 or end > stock["through_date"]
             ):
                 raise ValueError("Requested window exceeds verified listing or dividend history")
-            await cur.execute(
-                """SELECT trading_day,prev_trading_day,next_trading_day FROM meta.trading_calendar
-                   WHERE exchange=%s AND is_open AND trading_day BETWEEN %s AND %s
-                   ORDER BY trading_day""",
-                (stock["exchange"], start, end),
-            )
-            rows = await cur.fetchall()
-            days = [r["trading_day"] for r in rows]
-            if (
-                not days
-                or days[0] != start
-                or days[-1] != end
-                or any(
-                    r["prev_trading_day"] != prev for prev, r in zip(days, rows[1:], strict=False)
+            exchange = stock["exchange"]
+            cached_calendar = exchange_calendars.get(exchange)
+            if cached_calendar is None:
+                await cur.execute(
+                    """SELECT trading_day,prev_trading_day,next_trading_day
+                       FROM meta.trading_calendar
+                       WHERE exchange=%s AND is_open AND trading_day BETWEEN %s AND %s
+                       ORDER BY trading_day""",
+                    (exchange, start, end),
                 )
-                or (calendar is not None and days != calendar)
-            ):
-                raise ValueError("Requested window requires matching complete trading calendars")
-            previous = {r["trading_day"]: r["prev_trading_day"] for r in rows}
-            following = {r["trading_day"]: r.get("next_trading_day") for r in rows}
-            calendar = days
+                rows = await cur.fetchall()
+                days = [r["trading_day"] for r in rows]
+                if (
+                    not days
+                    or days[0] != start
+                    or days[-1] != end
+                    or any(
+                        r["prev_trading_day"] != prev
+                        for prev, r in zip(days, rows[1:], strict=False)
+                    )
+                    or (calendar is not None and days != calendar)
+                ):
+                    raise ValueError(
+                        "Requested window requires matching complete trading calendars"
+                    )
+                previous = {r["trading_day"]: r["prev_trading_day"] for r in rows}
+                following = {r["trading_day"]: r.get("next_trading_day") for r in rows}
+                exchange_calendars[exchange] = (days, previous, following)
+                calendar = days
+            else:
+                days, previous, following = cached_calendar
             await cur.execute(
                 """SELECT * FROM finance.dividend
                    WHERE instrument_id=%s AND raw_sha256=%s AND source=%s
