@@ -82,18 +82,14 @@ WHERE status IS NULL AND result_payload IS NULL;
 
 切流后使用受控测试账号逐项核验（不以静态 `/health` 代替业务就绪）：
 
-1. **发布与选项契约**：`GET /v1/diagnosis/options` 返回 `200`、4 个安全响应头、最新 `diag-v4-*` 版本、12 项 `declared_metrics`，且 `available_options.replay.version == "pa12-universe-v2"`。
-2. **存量 V1 快照兼容**：
-   - `GET /v1/diagnosis/snapshots` 返回 `200` 与 `Cache-Control: private, no-store`，历史 V1 快照（`status IS NULL`）正确派生 `run_status` 且与 `/result` 一致；
-   - 抽样调用存量 V1 快照的 `/result` 与 `/report` 返回 `200`；
-   - 既有 V1 分享链接仍可访问 `GET /v1/diagnosis/share/{token}/report`（`200`、`Cache-Control: no-store`）。
-3. **V2 完整链路与分享边界**：
-   - 提交样本组合 `POST /v1/diagnosis/snapshots` 返回 `201`，相同 `Idempotency-Key` 重放返回 `200`；
-   - `GET /result` 返回 `spec_version = "v2-full-20261201"`、冻结终态与 `blindspots`/`profile`；
-   - `GET /report` 在各方案 `kind="instrument"` 块返回 `holdings` + `instrument_facts`；
-   - `POST /share` → 匿名访问 `GET /v1/diagnosis/share/{token}/report` 返回 `200`、`Cache-Control: no-store`，响应全文不含股票代码、名称、`instrument_id`、`instrument_facts` 或自定义方案标签；
-   - 跨用户 `DELETE /v1/diagnosis/share/{token}` 返回 `403`，归属用户 `DELETE` 返回 `200`（重复调用幂等返回首次 `revoked_at`），随后公开访问 `GET /share/{token}/report` 立即返回 `404`（`share token revoked`）。
-4. **验收清理**：停用受控测试账号并确认其 token 被 `401` 拦截。
+| 验证分组 | 接口 / 操作 | 预期结果 |
+|---|---|---|
+| **发布与选项契约** | `GET /v1/diagnosis/options` | `200`、4 个安全头、最新 `diag-v4-*`、12 项 `declared_metrics`、`available_options.replay.version == "pa12-universe-v2"` |
+| **存量 V1 列表兼容** | `GET /v1/diagnosis/snapshots` | `200`、`Cache-Control: private, no-store`，历史 V1 快照（`status IS NULL`）派生 `run_status` 与 `/result` 一致 |
+| **存量 V1 详情与分享** | 抽样读 V1 `/result`、`/report` 与旧 `GET /share/{token}/report` | 全部 `200`；公开分享带 `Cache-Control: no-store` |
+| **V2 提交与冻结读取** | `POST /snapshots`（同键重放）→ `GET /result` / `GET /report` | 提交 `201`/重放 `200`；`spec_version="v2-full-20261201"`、含 `blindspots`/`profile`；`kind="instrument"` 返回 `holdings` + `instrument_facts` |
+| **V2 分享脱敏与撤销** | `POST /share` → 匿名读 `/share/{token}/report` → 跨用户/本人 `DELETE /share/{token}` → 再读公开报告 | 公开报告 `200`（`no-store`，不含代码/名称/`instrument_id`/`instrument_facts`/方案标签）；跨用户删 `403`、本人删 `200`（重复幂等返首次 `revoked_at`）；撤销后公开读返 `404`（`share token revoked`） |
+| **验收清理** | 停用受控测试账号后持原 token 请求 | 被 `401` 拦截 |
 
 ### 本机隔离演练实测参考（2026-12-03，macOS / PostgreSQL 18.6 + TimescaleDB 2.30.1）
 
@@ -110,6 +106,19 @@ WHERE status IS NULL AND result_payload IS NULL;
 ---
 
 ## 5. 分级回退与 TimescaleDB 恢复规程
+
+升级应用 `062`/`064` 后数据库结构不可直接回退给 V1 代码使用，切换与回退决策如下：
+
+```mermaid
+flowchart TD
+    Pre["升级前: 校验 57 迁移 + 全库 pg_dump -Fc + pg_restore --list"] --> Stop["停 getrich-api 与日更 timer"]
+    Stop --> Mig["执行 057..064 迁移 (总计 65 条)"]
+    Mig --> Daily["切 current/etl + 前台跑首日 v4 日更并验 valid=true"]
+    Daily --> Live["切 current/app + 启 API 与 timer + 深度复验"]
+    Live -- "仅需秒级止血" --> L1["L1: 设 GETRICH_DIAG_PUBLICATIONS_ENABLED=false 重启 API"]
+    Live -- "必须退回 V1" --> L2["L2 禁令: 严禁将 V1 代码直连 65 迁移库"]
+    L2 --> L3["L3 完整还原: 新建空库 -> timescaledb_pre_restore -> pg_restore -> timescaledb_post_restore -> 验 57 迁移后切回 v1.0.0"]
+```
 
 1. **L1 仅关闭诊断入口（秒级止血）**：将 `/srv/getrich/config/api-prod.env` 中的 `GETRICH_DIAG_PUBLICATIONS_ENABLED=false` 并重启 `getrich-api.service`（不影响已有日更与备份）。
 2. **L2 禁止直接用 V1 代码连接 65 迁移库**：因 `062` 已移除旧表且 `064` 已将活跃口径切为 `v2-full-20261201`，**不得**直接把 `/srv/getrich/current/{app,etl}` 指回 `v1.0.0` 并继续读写已升至 65 迁移的库；若需回退至 V1，必须走 L3 从升级前逻辑备份恢复。

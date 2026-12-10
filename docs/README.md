@@ -13,6 +13,7 @@
 | Agent／维护者解释取舍 | [DECISIONS.md](../.agents/brain/DECISIONS.md) | 按主题查业务与架构关键取舍；不收集实现技巧或单次排错 |
 | 前端开发者 | [前端指南](guides/frontend-dev.md) | 启动、代理、配置与排障 |
 | 策略／数据维护者 | [选股导入](guides/pick-import.md) | 文件格式、CLI、入池日期 |
+| 后端开发者与审核者 | [gr_api 后端导读](guides/gr-api-guide.md) | 目录分工、持仓诊断与通用策略回测的场景和执行链路、API 监控 |
 | 诊断页面接入者 | [诊断 API](guides/diagnosis-api.md) | 调用流程与状态，模型真源在代码／OpenAPI |
 | V1 上线与运维维护者 | [V1 发布切换指南](guides/v1-release-cutover.md) | `/srv/getrich` 目录隔离、配置解耦、T+1 晨间调度、服务加固与回退 |
 | V2 上线与运维维护者 | [V2 发布切换指南](guides/v2-release-cutover.md) | V1→V2 增量迁移（`057`～`064`）、`v3 -> v4` 日更切换、存量兼容复验与 TimescaleDB 备份回退 |

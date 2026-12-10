@@ -60,6 +60,16 @@ VITE_DEMO_USER_ID=
 
 ## 3. 开发期身份
 
+```mermaid
+flowchart LR
+    Req["前端请求"] --> HasJWT{"携带 Authorization: Bearer?"}
+    HasJWT -- "有效 JWT" --> User["按 JWT 用户放行"]
+    HasJWT -- "无效 / 过期 JWT" --> E401["返回 401 (不回退到 X-User-Id)"]
+    HasJWT -- "无 JWT" --> Mock{"APP_ENV=dev 且 ALLOW_MOCK_AUTH=true 且含 X-User-Id?"}
+    Mock -- "是" --> DemoUser["按 VITE_DEMO_USER_ID 放行"]
+    Mock -- "否" --> Anon["匿名访问 (私有接口返回 401)"]
+```
+
 未携带 JWT、也未启用 mock 身份时按匿名访问；需要登录的接口返回 `401`。本地需要模拟用户时：
 
 1. 在已配置连接的数据库客户端中执行 `SELECT id FROM app.users LIMIT 1;`，将已有用户的 UUID 填入 `VITE_DEMO_USER_ID`。根 `.env` 不会自动导出为 shell 变量，不能直接假设 `psql` 已获得其中的连接参数。
@@ -70,6 +80,13 @@ VITE_DEMO_USER_ID=
 mock 认证默认关闭，仅允许在 `APP_ENV=dev` 开启；它信任可伪造的请求头，只用于受控开发环境。边界见 [D-020](../../.agents/brain/DECISIONS.md#d-020)。
 
 ## 4. 启动与远程访问
+
+```mermaid
+flowchart LR
+    Browser["本机浏览器 (http://127.0.0.1:3000)"] -. "远程开发可选 SSH -L 3000" .-> Vite["Vite 开发服务 (:3000)"]
+    Vite -- "代理 /v1/*" --> API["FastAPI (127.0.0.1:8001)"]
+    API --> PG[("PostgreSQL")]
+```
 
 在 `apps/web` 下运行：
 

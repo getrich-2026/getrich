@@ -63,6 +63,22 @@ uv run gr-picks import --strategy STR_STK_001 --trading-day 2026-08-11 \
 
 ### 结果与覆盖语义
 
+```mermaid
+flowchart TD
+    In["读取文件与参数校验"] --> Struct{"格式/策略/空池通过?"}
+    Struct -- "否" --> Fail["[failed] 退出码 1 (不写库)"]
+    Struct -- "是" --> Row{"存在行级错误?"}
+    Row -- "是" --> Blocked["blocked 退出码 1 (整批不写入)"]
+    Row -- "否" --> Order{"trading_day 与最新 active 日比较"}
+    Order -- "< 最新 active 日" --> Reject["一律拒绝 (含 --overwrite)"]
+    Order -- "= 同日已有 active" --> Over{"带 --overwrite?"}
+    Over -- "否" --> RejectSame["拒绝覆盖 (退出码 1)"]
+    Over -- "是" --> Dry{"--dry-run?"}
+    Order -- "> 最新 active 日 (或首次)" --> Dry
+    Dry -- "是" --> Val["validated (退出码 0, 不写库)"]
+    Dry -- "否" --> Commit["committed (单事务旧批 superseded + 写新批新条目)"]
+```
+
 | 状态 | 含义 |
 | --- | --- |
 | `validated` | 预检通过，未写入 |
@@ -85,7 +101,19 @@ uv run gr-picks import --strategy STR_STK_001 --trading-day 2026-08-12 \
 
 ## 4. 入池日推算
 
-显式提供 `entry_date` 时采用该值，标记 `entry_date_source='provided'`；留空时标记 `derived`，按下表处理：
+显式提供 `entry_date` 时采用该值，标记 `entry_date_source='provided'`；留空时标记 `derived`，按以下决策路径处理：
+
+```mermaid
+flowchart TD
+    Start{"输入提供 entry_date?"} -- "是" --> Prov["取输入值 (entry_date_source=provided)"]
+    Start -- "否 (derived)" --> Cal{"查 prev_trading_day (缺则兜底 < 本期最大开市日)"}
+    Cal -- "找到上一交易日且有 active 批次" --> InPool{"该标的在上一期池中?"}
+    InPool -- "是" --> Inherit["继承上一期 entry_date"]
+    InPool -- "否 (含上一期确认空仓)" --> Reset["取本期 trading_day (重新入池)"]
+    Cal -- "无上一日 active 批次或日历缺失" --> Hist{"查本期之前该标的最近历史记录"}
+    Hist -- "有历史" --> Reuse["沿用历史 entry_date + WARN 并追加 note"]
+    Hist -- "无历史" --> First["取本期 trading_day"]
+```
 
 | 条件 | 处理 |
 | --- | --- |

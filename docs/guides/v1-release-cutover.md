@@ -19,7 +19,21 @@
 
 ## 2. 发布目录与构建差异（`app` vs `etl`）
 
-`/srv/getrich` 将在线 API 运行环境（`app`）与数据采集发布环境（`etl`）物理隔离，经原子软链 `/srv/getrich/current/app` 与 `/srv/getrich/current/etl` 指向对应版本目录。**两者绝对不能共用 `--no-editable` 虚拟环境**：
+`/srv/getrich` 将在线 API 运行环境（`app`）与数据采集发布环境（`etl`）物理隔离，配置与凭证也按最小权限拆分，经原子软链 `/srv/getrich/current/{app,etl}` 切换版本。**`app` 与 `etl` 绝对不能共用 `--no-editable` 虚拟环境**：
+
+```mermaid
+flowchart LR
+    Nginx["Nginx 反代 (屏蔽外网 /metrics, 限流 /auth 与 /snapshots)"] --> ApiSvc["getrich-api.service (127.0.0.1:8001)"]
+    ApiEnv["api-prod.env (0600, 含 JWT_SECRET, 严禁供应商密钥)"] -.-> ApiSvc
+    AppRel["current/app (--no-editable, 仅 gr-api 闭包)"] -.-> ApiSvc
+    ApiSvc --> PG[("PostgreSQL / TimescaleDB (127.0.0.1:5432, named volume)")]
+
+    Timer["systemd 定时器 (09:00 / 12:30 / 14:15 日更; 03:30 备份)"] --> Ops["/srv/getrich/ops/ (run-v1-daily / run-backup / run-health)"]
+    DataEnv["data-prod.env (0600, 含供应商密钥与飞书 Webhook, 严禁 JWT_SECRET)"] -.-> Ops
+    EtlRel["current/etl (editable + 干净 .git, 含 gr-data/gr-db)"] -.-> Ops
+    Ops --> PG
+    Ops --> State["/srv/getrich/state/ (raw_parquet / backups / artifacts / health / logs)"]
+```
 
 | 维度 | API 运行副本（`/srv/getrich/releases/<id>/app`） | 日更与迁移副本（`/srv/getrich/releases/<id>/etl`） | 约束原因 |
 |---|---|---|---|
@@ -150,6 +164,44 @@ WantedBy=timers.target
 - `15:00 Asia/Shanghai` 之后如需手工补跑历史缺日，必须显式传 `--start <起始日> --end <米筐已发布的上一交易日>`。
 - `/srv/getrich/ops/run-health.py` 对齐：存在 `daily-blocked.json`、`!publication_is_valid`、日更卡死超时或 `lag > 1` 判为 `alerts`（`passed=false`）；`pending_upstream` 且 `lag <= 1` 在开市日 `13:30` 前判正常等待，`13:30`～`14:59` 写入 `warnings` 提示提前人工核查。
 
+### 4.3 飞书异常告警接入（群自定义机器人 Webhook）
+
+`gr_tools.notify`（[`notify.py`](../../packages/gr-tools/src/gr_tools/notify.py)）提供纯标准库实现的飞书群自定义机器人告警封装（支持可选 HMAC-SHA256 签名校验、指数退避重试与发送异常隔离，不新增第三方依赖）。
+
+1. **群内建机器人并配置环境变量**：在运维告警群创建自定义机器人，建议勾选「签名校验」，在 `/srv/getrich/config/data-prod.env`（权限 `0600`）追加以下配置（未配置 `FEISHU_WEBHOOK_URL` 时 `FeishuNotifier.from_env()` 返回 `None`，脚本自动静默跳过，不阻塞主任务）：
+
+```dotenv
+FEISHU_WEBHOOK_URL=<YOUR_FEISHU_WEBHOOK_URL>
+FEISHU_WEBHOOK_SECRET=<YOUR_FEISHU_WEBHOOK_SECRET>
+# 可选：FEISHU_WEBHOOK_TIMEOUT=10
+# 可选：FEISHU_WEBHOOK_RETRIES=3
+```
+
+2. **触发边界与接入示例**：
+   - `/srv/getrich/ops/run-v1-daily.py`：仅在退出码非 `0` 或生成 `daily-blocked.json` 时发送 `level="error"` 告警；正常的 `pending_upstream`（退出码 `0`）不发送告警。
+   - `/srv/getrich/ops/run-health.py`：`alerts` 非空发送 `level="error"`；仅 `warnings` 非空发送 `level="warning"`；全部正常不刷屏。
+
+```python
+from gr_tools.notify import FeishuNotifier
+
+notifier = FeishuNotifier.from_env()
+if notifier is not None and (alerts or warnings):
+    notifier.send_alert(
+        title="GetRich 运维巡检告警" if alerts else "GetRich 运维巡检预警",
+        level="error" if alerts else "warning",
+        summary=f"alerts={len(alerts)}, warnings={len(warnings)}",
+        details={"passed": str(passed), "publication": str(pub_version)},
+        items=[*alerts, *warnings],
+    )
+```
+
+3. **配置后单条冒烟验证**（在加载 `data-prod.env` 后执行）：
+
+```bash
+/srv/getrich/current/etl/.venv/bin/python -c \
+  'from gr_tools.notify import FeishuNotifier; n = FeishuNotifier.from_env(); assert n and n.send_alert("GetRich 告警通道连通测试", level="info", summary="Webhook 配置校验通过")'
+```
+
 ---
 
 ## 5. `getrich-api.service`、反向代理与网络边界加固
@@ -197,6 +249,30 @@ WantedBy=multi-user.target
 
 ## 6. 原子发布、上线复验与回退步骤
 
-1. **切换顺序**：离线构建 `releases/<id>/{app,etl}` 并确认 `/srv/getrich/state/artifacts` 存在 → 在 `etl` 运行 `diagnosis-daily status` 核验 `valid: true` 并对 `api-prod.env` 执行 `load_api_settings()` 预检 → 更新 `getrich-v1-daily.{timer,service}` 为晨间窗口并 `systemctl daemon-reload && systemctl restart getrich-v1-daily.timer` → `ln -sfn` 原子切换 `/srv/getrich/current/{etl,app}` 并重启 `getrich-api.service`。
-2. **深度上线复验（不以静态 `/health` 代替业务就绪）**：用真实受控账号核验 `GET /v1/diagnosis/options`（`200`、最新 `v3` 版本、7 项指标、4 个安全头）、三股样本 `POST /v1/diagnosis/snapshots`（`201`、幂等重放 `200`、`calibrated: false`）、未登录 `401`（`request_id` 与 `X-Request-Id` 一致）、跨用户 `403`、`/v1/backtest-jobs/backtest` 返回 `404`、外网 `/metrics` 拒绝访问，最后停用临时账号并确认停用账号登录被 `401` 拦截。
-3. **异常回退**：仅关闭诊断读取时将 `api-prod.env` 的 `GETRICH_DIAG_PUBLICATIONS_ENABLED=false` 并重启 `getrich-api.service`（不影响日更与备份）；代码回退时将 `current/app` `ln -sfn` 指回上一版兼容 schema 的 `releases/<prev_id>/app` 并重启。严禁删表、逆改 `ops.schema_migrations` 或直接覆盖生产库；数据库恢复必须先还原至全新隔离库核对后再另审切换。
+### 6.1 原子切换顺序
+
+```mermaid
+flowchart LR
+    S1["1. 离线构建 releases/<id>/{app,etl} 并确认 state/artifacts 存在"] --> S2["2. etl 验 diagnosis-daily status=valid 且预检 api-prod.env"]
+    S2 --> S3["3. 更新晨间定时器并 systemctl daemon-reload + restart timer"]
+    S3 --> S4["4. ln -sfn 原子切换 current/{etl,app} 并重启 getrich-api.service"]
+    S4 --> S5["5. 执行下表深度复验并停用临时账号"]
+```
+
+### 6.2 深度上线复验 Checklist（不以 `/health` 代替业务就绪）
+
+| 检查项 | 请求 / 操作 | 预期结果 |
+|---|---|---|
+| 发布与安全头 | 受控账号调 `GET /v1/diagnosis/options` | `200`、最新 `v3` 版本、7 项指标、4 个安全响应头 |
+| 诊断提交与幂等 | 提交三股样本 `POST /v1/diagnosis/snapshots`（原键重放一次） | 首次 `201`、重放 `200`、`calibrated: false` |
+| 鉴权与请求 ID | 未登录访问私有接口；跨用户访问他人快照 | 未登录 `401` 且 `request_id == X-Request-Id`；跨用户 `403` |
+| 路由收敛与边界 | 访问 `/v1/backtest-jobs/backtest`；外网访问 `/metrics` | 回测路由 `404`；外网 `/metrics` 返回 `403` |
+| 账号清理 | 停用临时验收账号后用原 token 再请求 | 被 `401` 拦截 |
+
+### 6.3 异常回退策略
+
+| 故障范围 | 回退动作 | 红线约束 |
+|---|---|---|
+| **仅关闭诊断入口** | 在 `api-prod.env` 设 `GETRICH_DIAG_PUBLICATIONS_ENABLED=false` 并重启 `getrich-api.service` | 不影响日更与备份 |
+| **回退后端代码** | 用 `ln -sfn` 将 `current/app` 指回上一版兼容 schema 的 `releases/<prev_id>/app` 并重启 | 严禁删表、逆改 `ops.schema_migrations` 或覆盖生产库 |
+| **需要数据库恢复** | 先用逻辑备份恢复至全新隔离库核对，再另审切换方案 | 绝不在现库上直接覆盖还原 |
