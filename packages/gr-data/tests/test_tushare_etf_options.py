@@ -2298,3 +2298,84 @@ def test_czce_metadata_duplicate_in_daily_still_stops(asset_setup):
     client.query_all = query
     with pytest.raises(ValueError, match="exchange and suffix mismatch"):
         OptionDailyFetcher(client, ctx).fetch("init")
+
+
+@pytest.mark.parametrize("missing", [None, ""])
+def test_delisted_etf_missing_listing_date_is_quarantined(asset_setup, missing):
+    paths, ctx, client = asset_setup
+    original = client.query_all
+
+    def source(api, **params):
+        frame = original(api, **params)
+        if api == "etf_basic" and params["exchange"] == "SH" and params["list_status"] == "D":
+            frame = pd.concat(
+                [
+                    frame,
+                    pd.DataFrame(
+                        [
+                            dict(
+                                etf_meta("501041.SH"),
+                                list_status="D",
+                                list_date=missing,
+                                extname=None,
+                            )
+                        ]
+                    ),
+                ],
+                ignore_index=True,
+            )
+        return frame
+
+    client.query_all = source
+    EtfInstrumentsFetcher(client, ctx).fetch()
+    path = paths.dataset_file("tushare", "instruments", "etf")
+    raw, receipt = read_asset_observation(path)
+    assert raw is not None and raw.loc[raw.ts_code.eq("501041.SH"), "list_status"].tolist() == ["D"]
+    assert receipt["scope"]["missing_listing_date_rows"] == {"rows": 1, "samples": ["501041.SH"]}
+    obj = importer(EtfInstrumentsImporter, paths)
+    assert "501041.SH" not in set(obj.build().symbol)
+    assert any("Quarantined unverified ETF identity rows=1" in s for s in obj.soft_warnings)
+
+
+def test_delisted_etf_invalid_date_still_rejected(asset_setup):
+    _paths, ctx, client = asset_setup
+    original = client.query_all
+
+    def source(api, **params):
+        frame = original(api, **params)
+        if api == "etf_basic" and params["exchange"] == "SH" and params["list_status"] == "D":
+            frame = pd.concat(
+                [
+                    frame,
+                    pd.DataFrame(
+                        [dict(etf_meta("501041.SH"), list_status="D", list_date="20260230")]
+                    ),
+                ],
+                ignore_index=True,
+            )
+        return frame
+
+    client.query_all = source
+    with pytest.raises(ValueError):
+        EtfInstrumentsFetcher(client, ctx).fetch()
+
+
+def test_option_metadata_retries_transient_empty_response(asset_setup):
+    paths, ctx, client = _prepare_option_daily(asset_setup)
+    ctx.option_exchanges = ("DCE",)
+    meta_row = option_meta("DCE")
+    calls = {"exact": 0, "batch": 0}
+
+    def query(params):
+        if "ts_code" in params:
+            calls["exact"] += 1
+            return pd.DataFrame() if calls["exact"] == 1 else pd.DataFrame([meta_row])
+        calls["batch"] += 1
+        return pd.DataFrame([meta_row])
+
+    client.override["opt_basic"] = query
+    OptionInstrumentsFetcher(client, ctx).fetch("init")
+    assert calls["exact"] == 2
+    assert calls["batch"] == 1
+    raw, _ = read_asset_observation(paths.dataset_file("tushare", "instruments", "option"))
+    assert raw is not None and raw["ts_code"].tolist() == [meta_row["ts_code"]]

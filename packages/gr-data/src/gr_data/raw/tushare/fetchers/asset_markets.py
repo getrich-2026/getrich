@@ -16,7 +16,10 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from gr_data.common.dates import int_to_date, today_int
-from gr_data.common.empty_response_retry import retry_empty_historical_response
+from gr_data.common.empty_response_retry import (
+    retry_empty_historical_response,
+    retry_empty_response,
+)
 from gr_data.common.parquet import read_parquet_strict, write_parquet
 from gr_data.common.retry import PermanentError, retry_call
 from gr_data.raw.base import BaseFetcher, RawContext, month_range
@@ -821,6 +824,14 @@ class OptionInstrumentsFetcher(_AssetFetcher):
                     supplemental_codes.add(code)
                     # 仅内部引导和显式 fallback 使用，返回前剥离，不写 Tushare 兼容文件。
                     return supplement.by_code.loc[[code], list(CZCE_METADATA_FIELDS)].copy()
+                frame = retry_empty_response(
+                    frame,
+                    lambda: query(exchange, ts_code=code),
+                    is_empty=lambda df: df.empty,
+                    logger=self.log,
+                    context={"api": "opt_basic", "exchange": exchange, "ts_code": code},
+                )
+            if frame.empty:
                 error = PermanentError(f"Unresolved option metadata code={code}")
                 raise failure(frame, exchange, error, code=code, underlying=underlying) from error
             return checked(frame, exchange, code=code, underlying=underlying)

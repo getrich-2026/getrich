@@ -53,8 +53,12 @@ def conflicting_etf_code_mask(frame: pd.DataFrame) -> pd.Series:
 
 
 def missing_etf_listing_mask(frame: pd.DataFrame) -> pd.Series:
-    """L 名单上市日缺失时只保留 raw；非法日期不当作缺失隔离。"""
-    return frame["list_status"].eq("L") & (frame["list_date"].isna() | frame["list_date"].eq(""))
+    """L 缺上市日，或 D 既缺上市日又缺场内简称（未挂牌退市份额）时只保留 raw；非法日期不隔离。"""
+    missing_date = frame["list_date"].isna() | frame["list_date"].eq("")
+    missing_extname = frame["extname"].isna() | frame["extname"].astype(str).str.strip().eq("")
+    return missing_date & (
+        frame["list_status"].eq("L") | (frame["list_status"].eq("D") & missing_extname)
+    )
 
 
 def czce_settlement_only_mask(frame: pd.DataFrame) -> pd.Series:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
@@ -878,6 +879,45 @@ class IndexBars1dImporter(_BaseBarsImporter):
         return out[list(self.contract.columns)].reset_index(drop=True)
 
 
+_CONTINUOUS_ALPHA_RE = re.compile(r"^([A-Za-z]+)\.(CFX|DCE|ZCE|SHF|INE|GFE)$")
+_CONTINUOUS_INDEXED_RE = re.compile(r"^([A-Za-z]+)L[0-9]+\.(CFX|DCE|ZCE|SHF|INE|GFE)$")
+_DATED_FUTURE_RE = re.compile(r"^([A-Za-z]+)[0-9]{3,4}\.(CFX|DCE|ZCE|SHF|INE|GFE)$")
+
+
+def _unregistered_continuous_future_codes(codes: set[str], id_map: Mapping[str, int]) -> set[str]:
+    """识别供应商 fut_basic 漏列、但同品种具体到期合约已登记的合成连续合约代码。
+
+    仅匹配无到期年月的连续代码（如 LI.GFE、LIL.GFE、LIL1.GFE），且要求
+    id_map 中已存在同交易所、同品种的具体到期合约（如 LI2706.GFE）；
+    具体到期合约或未知品种缺失映射一律不放行。
+    """
+    missing = codes - set(id_map)
+    if not missing:
+        return set()
+    registered_products: dict[str, set[str]] = {}
+    for symbol in id_map:
+        match = _DATED_FUTURE_RE.fullmatch(symbol)
+        if match:
+            registered_products.setdefault(match.group(2), set()).add(match.group(1))
+    excluded: set[str] = set()
+    for code in missing:
+        alpha = _CONTINUOUS_ALPHA_RE.fullmatch(code)
+        if alpha:
+            head, suffix = alpha.group(1), alpha.group(2)
+            candidates = {head}
+            if head.endswith("L") and len(head) >= 2:
+                candidates.add(head[:-1])
+        else:
+            indexed = _CONTINUOUS_INDEXED_RE.fullmatch(code)
+            if not indexed:
+                continue
+            suffix = indexed.group(2)
+            candidates = {indexed.group(1)}
+        if candidates & registered_products.get(suffix, set()):
+            excluded.add(code)
+    return excluded
+
+
 class FutureBars1dImporter(_BaseBarsImporter):
     """fut_daily → market.future_bar_1d。
 
@@ -1002,7 +1042,25 @@ class FutureBars1dImporter(_BaseBarsImporter):
             raise ValueError("fut_daily 含负成交量、成交额或持仓量")
 
         m["dt"] = _parse_trade_date(m, "fut_daily")
-        m = self._attach_ids(m, self._id_map())
+        id_map = self._id_map()
+        unregistered_continuous = _unregistered_continuous_future_codes(set(m["ts_code"]), id_map)
+        if unregistered_continuous:
+            skip_mask = m["ts_code"].isin(unregistered_continuous)
+            skipped_rows = int(skip_mask.sum())
+            symbols = sorted(unregistered_continuous)
+            self._soft(
+                f"fut_daily excluded unregistered continuous contract rows "
+                f"(vendor fut_basic missing): rows={skipped_rows} symbols={symbols}"
+            )
+            self.log.warning(
+                "fut_daily excluded unregistered continuous contracts rows=%d symbols=%s",
+                skipped_rows,
+                symbols,
+            )
+            m = m.loc[~skip_mask]
+            if m.empty:
+                return pd.DataFrame(columns=list(self.contract.columns))
+        m = self._attach_ids(m, id_map)
         if m.empty:
             return pd.DataFrame(columns=list(self.contract.columns))
 

@@ -138,3 +138,30 @@ def test_ordinary_ine_contract_not_treated_as_tas(tmp_raw_root):
     frame = importer.build()
     assert frame["instrument_id"].tolist() == [3]
     assert not importer.collect_soft_warnings()
+
+
+def test_unregistered_continuous_future_excluded_when_dated_contract_registered(tmp_raw_root):
+    rows = [
+        _row(True, ts_code="LI2706.GFE"),
+        _row(True, ts_code="LI.GFE"),
+        _row(True, ts_code="LIL.GFE"),
+        _row(True, ts_code="LIL1.GFE"),
+    ]
+    importer = _importer(tmp_raw_root, True, rows)
+    importer._id_map = lambda: {"LI2706.GFE": 10}
+    frame = importer.build()
+    assert frame["instrument_id"].tolist() == [10]
+    warnings = importer.collect_soft_warnings()
+    assert any(
+        "unregistered continuous" in w and "LI.GFE" in w and "LIL.GFE" in w for w in warnings
+    )
+
+
+@pytest.mark.parametrize("code", ["LI2707.GFE", "UNKNOWN.GFE", "UNKNOWNL.GFE"])
+def test_unregistered_dated_or_unknown_future_still_rejected(tmp_raw_root, code):
+    importer = _importer(
+        tmp_raw_root, True, [_row(True, ts_code="LI2706.GFE"), _row(True, ts_code=code)]
+    )
+    importer._id_map = lambda: {"LI2706.GFE": 10}
+    with pytest.raises(Exception, match=code):
+        importer.build()

@@ -83,3 +83,36 @@ def retry_empty_historical_response(
         f"Unexplained empty historical response context={dict(context)} day={day} "
         "after 3 extra queries"
     )
+
+
+def retry_empty_response(
+    result: T,
+    query: Callable[[], T],
+    *,
+    is_empty: Callable[[T], bool],
+    logger: logging.Logger,
+    context: Mapping[str, str],
+) -> T:
+    """对非日期接口的瞬态空响应执行有界重查（最多三次）；仍为空时原样返回。
+
+    不吞接口异常、不重试坏的非空结果；调用方负责在仍为空时执行原有失败留证与门禁。
+    """
+    if not is_empty(result):
+        return result
+    for attempt, seconds in enumerate(EMPTY_RESPONSE_BACKOFF_SECONDS, start=1):
+        logger.warning(
+            "Empty response retry context=%s extra_attempt=%d/3 backoff_seconds=%d",
+            dict(context),
+            attempt,
+            seconds,
+        )
+        sleep_s(seconds)
+        result = query()
+        if not is_empty(result):
+            logger.info(
+                "Empty response recovered context=%s extra_queries=%d",
+                dict(context),
+                attempt,
+            )
+            return result
+    return result
