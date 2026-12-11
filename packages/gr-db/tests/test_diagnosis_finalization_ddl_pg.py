@@ -102,9 +102,26 @@ def _dictionary(capsys, *, fail_on_drift=False):
 @pytest.mark.integration
 def test_fresh_runner_applies_full_chain(isolated_db):
     plan = migrate_postgres(isolated_db)
-    assert [int(m.name[:3]) for m in plan.migrations] == list(range(65))
+    assert [int(m.name[:3]) for m in plan.migrations] == list(range(66))
     assert [key for key, row in _specs(isolated_db).items() if row[5]] == [V2]
     assert _run_status_length(isolated_db) == 24
+    cols = {
+        row[0]: (row[1], row[2])
+        for row in isolated_db.execute(
+            """SELECT column_name, numeric_precision, numeric_scale
+               FROM information_schema.columns
+               WHERE table_schema='market' AND table_name='option_greeks_1d'
+                 AND column_name IN ('iv', 'delta', 'gamma', 'vega', 'theta', 'rho')"""
+        ).fetchall()
+    }
+    assert cols == {
+        "iv": (12, 8),
+        "delta": (12, 8),
+        "gamma": (12, 8),
+        "vega": (20, 8),
+        "theta": (20, 8),
+        "rho": (20, 8),
+    }
 
 
 @REAL_PG
@@ -139,7 +156,7 @@ def test_upgrade_preserves_old_rows_and_is_idempotent(before_064, capsys):
     conn.commit()
 
     plan = migrate_postgres(conn)
-    assert [m.name for m in plan.migrations] == [PATH.name]
+    assert [m.name for m in plan.migrations] == [PATH.name, "065_option_greeks_precision.sql"]
     assert _run_status_length(conn) == 24
     assert conn.execute(
         "SELECT status,result_payload FROM diag.portfolio_snapshot WHERE snapshot_id=%s",

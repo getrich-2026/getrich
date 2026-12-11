@@ -6,6 +6,7 @@ from decimal import Decimal
 import pandas as pd
 import pytest
 from gr_data.ingest.ricequant.option_history import (
+    GREEK_FIELDS,
     GREEK_METHOD,
     GREEK_UNITS,
     GREEKS_RULE,
@@ -122,11 +123,32 @@ def greek(**updates: object) -> dict[str, object]:
     }
 
 
+def test_greek_expanded_precision_accepts_large_theta_vega_rho() -> None:
+    rows, pending = prepare_greeks(
+        pd.DataFrame([greek(theta=-1616000.12345678, vega=11200.5, rho=-23400.25)])
+    )
+    assert not pending and len(rows) == 1
+    assert rows[0]["theta"] == Decimal("-1616000.12345678")
+    assert rows[0]["vega"] == Decimal("11200.50000000")
+    assert rows[0]["rho"] == Decimal("-23400.25000000")
+
+
 def test_greek_overflow_is_pending_without_blocking_independent_row() -> None:
-    rows, pending = prepare_greeks(pd.DataFrame([greek(), greek(order_book_id="other", theta=-3)]))
+    rows, pending = prepare_greeks(
+        pd.DataFrame([greek(theta=-1e12), greek(order_book_id="other", theta=-3)])
+    )
     assert len(rows) == 1 and rows[0]["rq_code"] == "other"
     assert len(pending) == 1 and pending[0]["field"] == "theta"
-    assert pending[0]["raw_value"] == "-10297.120805886261"
+    assert pending[0]["reason"] == "NUMERIC(20,8) overflow"
+
+    narrow: dict[str, tuple[int, int]] = dict.fromkeys(GREEK_FIELDS, (12, 8))
+    rows_narrow, pending_narrow = prepare_greeks(
+        pd.DataFrame([greek(), greek(order_book_id="other", theta=-3)]),
+        precision=narrow,
+    )
+    assert len(rows_narrow) == 1 and rows_narrow[0]["rq_code"] == "other"
+    assert len(pending_narrow) == 1 and pending_narrow[0]["field"] == "theta"
+    assert pending_narrow[0]["raw_value"] == "-10297.120805886261"
 
 
 @pytest.mark.parametrize("field,value", [("iv", None), ("gamma", float("inf")), ("delta", 2)])

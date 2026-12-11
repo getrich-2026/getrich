@@ -26,6 +26,15 @@ from gr_data.common.ownership import OwnershipManager
 
 
 GREEK_FIELDS = ("iv", "delta", "gamma", "vega", "theta", "rho")
+# 与 065_option_greeks_precision.sql 后的 market.option_greeks_1d DDL 严格对齐。
+GREEK_DDL_PRECISION: dict[str, tuple[int, int]] = {
+    "iv": (12, 8),
+    "delta": (12, 8),
+    "gamma": (12, 8),
+    "vega": (20, 8),
+    "theta": (20, 8),
+    "rho": (20, 8),
+}
 GREEK_METHOD = {
     "model_family": "BS",
     "model": "implied_forward",
@@ -176,7 +185,7 @@ def prepare_greeks(
     缺失、非有限、超精度或越界记录留待核实；不会为一般溢出自动置 NULL。
     不同独立合约日可继续处理，重复业务键则整批拒绝。
     """
-    precision = precision or dict.fromkeys(GREEK_FIELDS, (12, 8))
+    precision = precision or GREEK_DDL_PRECISION
     result, pending = [], []
     for row in _frame(frame, GREEK_FIELDS).to_dict("records"):
         item = {"rq_code": row["order_book_id"], "trading_day": row["trading_date"]}
