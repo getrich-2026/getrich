@@ -53,7 +53,7 @@ gr-backtest 与 gr-tools 各有一份 `test_package_boundaries.py` 静态守卫�
 - 不要在仓库内执行 `docker compose up`、`down` 或 `restart`。改动 `deploy/` 后，把其中的文件同步到仓库外部署目录的根（不保留外层 `deploy/`），再在那里校验和重启。
 - **三个数据库的数据目录只能用 named volume，绝不 bind mount 宿主机目录**（D-004）；**备份走 `pg_dump` / `clickhouse-client` / `BGSAVE` 等逻辑导出，不拷贝数据目录**。日志目录可以 bind。
 
-## 2. 数据库职责划分（铁律）
+## 2. 数据库职责划分（强制约束）
 
 | 数据库 | 存储实体 | 约束 |
 |---|---|---|
@@ -75,7 +75,7 @@ gr-backtest 与 gr-tools 各有一份 `test_package_boundaries.py` 静态守卫�
   `instrument_id` 整批为 NULL、交易日历一条都查不到。
 - 引用其它表的 id 列，类型必须与被引用主键一致（D-006）。
 
-**绝对禁止**在 ClickHouse 中执行事务更新或行级频繁删除。
+**禁止**在 ClickHouse 中执行事务更新或行级频繁删除。
 
 ## 3. 量化与时序规范
 
@@ -85,7 +85,7 @@ gr-backtest 与 gr-tools 各有一份 `test_package_boundaries.py` 静态守卫�
 - PostgreSQL 在 `pool.py` 初始化时已强制 `SET timezone='Asia/Shanghai'`，所有写入的 timestamp 必须显式处理时区。
 - ClickHouse 因子表的时间字段必须用 `DateTime64(3, 'Asia/Shanghai')`。
 - PostgreSQL 行情表：分钟线 `dt` 用 `TIMESTAMPTZ`，日线 `dt` 用 `DATE`。**读日线时必须显式钉住时区**（`dt::timestamp AT TIME ZONE 'Asia/Shanghai'`）—— `DATE` 与 `timestamptz` 比较会按会话时区解释，不钉住就随连接配置漂移，边界日期整体错一天。
-- 含跨日夜盘（21:00 至次日 02:30）的时序数据必须带时区，**绝对禁止**只用 `Date` 区分。
+- 含跨日夜盘（21:00 至次日 02:30）的时序数据必须带时区，**禁止**只用 `Date` 区分。
 - datetime 全部 timezone-aware 或全部 naive，不混用。
 
 ### 3.2 列名与精度
@@ -115,7 +115,7 @@ gr-backtest 与 gr-tools 各有一份 `test_package_boundaries.py` 静态守卫�
 （`(source, source_symbol) → instrument_id`）。映射规则显式写在
 `ingest/<provider>/symbols.py`，不静默改写代码格式；供应商后缀常与通行简称不同（如 tushare 期货 `SHF`／`ZCE`），以该文件为准，不凭记忆写。
 
-**单表单一来源（铁律）**：数据库内同一张目标表只能由一个 provider 写入，登记在
+**单表单一来源（强制约束）**：数据库内同一张目标表只能由一个 provider 写入，登记在
 `ops.table_ownership`，ingest／stream 写库前校验；转移归属必须显式走 `gr-data own release/set`。
 唯一例外是按 `(source, source_symbol)` 隔离写入的 `meta.symbol_map`，不得据此放宽其他表（D-012）。
 
@@ -159,7 +159,7 @@ freq ∈ 1d/1m）；来源列统一 `source`。canonical 列定义集中在 `com
 - 模块只用 `logging.getLogger(__name__)` 记录事件，不配置 handler、不创建日志文件，**禁止 `print()` 做运行日志**（CLI 正常结果输出除外）。各包不各起一套日志配置。
 - 输出只在启动入口用 `gr_tools.config.setup_logging(logging_config)` 配置（API 在 lifespan、Celery 在日志启动信号中）；业务 filter 挂在输出 handler 上，才能处理子 logger 传播来的记录。
 - 日志消息英文，带可定位任务的字段；`DEBUG` 诊断、`INFO` 进度、`WARNING` 可恢复异常、`ERROR` 操作失败。记录异常时同样不得泄漏凭证或完整 payload。
-- **绝对禁止**在没有 `try-except` 隔离的情况下发起外部 API 调用或网络请求：在请求／任务边界隔离，明确超时、恢复或失败返回；底层仅在能够恢复或补充上下文时捕获，保留异常链向上传播。
+- **禁止**在没有 `try-except` 隔离的情况下发起外部 API 调用或网络请求：在请求／任务边界隔离，明确超时、恢复或失败返回；底层仅在能够恢复或补充上下文时捕获，保留异常链向上传播。
 - 禁止裸 `except:`、`except Exception: pass` 或只记日志后伪装成功。批处理隔离独立任务的失败并汇总报告；具有原子性要求的任务整体回滚。
 
 ### 4.4 测试与依赖
@@ -168,7 +168,7 @@ freq ∈ 1d/1m）；来源列统一 `source`。canonical 列定义集中在 `com
 - 随机测试与基准显式固定所用随机数生成器的种子；不修改生产代码的全局随机状态来迎合测试。
 - 覆盖率以仓库配置和 CI 为准（当前 Python CI 为 75%），不另设模板阈值，不为提高覆盖率编写无行为断言的测试。
 - 依赖声明在对应包的 `pyproject.toml`，运行依赖与开发依赖分开，使用 `uv` 更新并同步 lock；不手改锁文件。
-- 自动修复和格式化仅限本次改动的文件；检查通过后停止，不顺手修复无关基线问题。纯指令／文档变更检查差异、链接与路径，不要求跑业务测试或连接真库。
+- 自动修复和格式化仅限本次改动的文件；检查通过后结束本项验证，继续其余已授权交付，不修复无关基线问题。纯指令／文档变更检查差异、链接与路径，不要求跑业务测试或连接真库。
 
 ### 4.5 配置归属与环境来源
 
@@ -253,7 +253,7 @@ CI 默认只启动 PG；手动 workflow_dispatch 勾选 `extra_services` 可启�
 
 `docs/` 下的指南、待决问题与历史材料按读者组织，导航与新增规则见 [`docs/README.md`](docs/README.md)；`docs/history/` 是已完成快照，不能当作当前任务指令。
 
-- **会话开始**：先读 NOTES，再按任务查 DECISIONS 的主题索引及相关指南；不默认加载所有历史材料。
+- 续接进度、修改实现或依赖当前状态时先读 NOTES。涉及历史取舍时查 DECISIONS 对应条目与指南。独立释义或排版可直接处理。
 - **会话结束**：实质性代码、schema 或技术方案变化后更新 NOTES；完成项从状态／待办中移除，长期原因写入 DECISIONS。
 - **新增文档**：先明确读者、用途、状态；优先更新已有文件。只有独立用途或用户要求时才新建，不为每次修复创建总结。
 - **决策维护**：只记录业务口径、数据可信度、架构边界等关键取舍；实现技巧与单次排错留在代码／测试／指南。日常以追加和明确取代为主；用户授权清理时可删除、合并并按要求重编号，同步索引、锚点及现行引用。
@@ -265,11 +265,11 @@ CI 默认只启动 PG；手动 workflow_dispatch 勾选 `extra_services` 可启�
 
 - 不静默变更架构、依赖、凭证、数据路径、公开 API、表结构 —— 这几类必须先说。
 - 保留工作区已有修改，仅改任务所需文件；未获用户明确要求，不得 commit、push、publish、deploy、创建 PR 或发送外部消息。工具权限 allow 不等于用户授权。
-- **绝对禁止**输出或提交真实凭证、token、私钥，以及本地 `.env` 里的真实值。
-- **绝对禁止**用 `git reset --hard` 等 destructive 命令修改未提交的工作区代码。
-- **绝对禁止**在 `packages/gr-api/src/gr_api/main.py::create_app()` 中移除 `SecurityHeadersMiddleware` —— 这是协议级 XSS 兜底（`Content-Security-Policy` / `X-Frame-Options` / `nosniff` / `Referrer-Policy`），也是 OWASP 推荐做法。新增路由或中间件时，测试必须用 `TestClient` 验证响应仍带这 4 个头。
-- **绝对禁止**未经 DOMPurify 或等效清洗就用 `dangerouslySetInnerHTML` 渲染用户内容。
-- 超过 100,000 行的数据集**绝对禁止**存普通 CSV，必须用 Parquet（`zstd` 压缩）。
+- **禁止**输出或提交真实凭证、token、私钥，以及本地 `.env` 里的真实值。
+- **禁止**用 `git reset --hard` 等 destructive 命令修改未提交的工作区代码。
+- **禁止**在 `packages/gr-api/src/gr_api/main.py::create_app()` 中移除 `SecurityHeadersMiddleware` —— 这是协议级 XSS 兜底（`Content-Security-Policy` / `X-Frame-Options` / `nosniff` / `Referrer-Policy`），也是 OWASP 推荐做法。新增路由或中间件时，测试必须用 `TestClient` 验证响应仍带这 4 个头。
+- **禁止**未经 DOMPurify 或等效清洗就用 `dangerouslySetInnerHTML` 渲染用户内容。
+- 超过 100,000 行的数据集**禁止**存普通 CSV，必须用 Parquet（`zstd` 压缩）。
 
 ## 9. 语言约定
 
