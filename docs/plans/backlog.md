@@ -2,7 +2,7 @@
 
 面向安排工作的项目维护者。本文只保留未关闭、可落实的实现缺口与待定口径，不是已批准的实施计划，不授权变更 API、schema、依赖或工作库。
 
-基线核对：**2026-12-03**（V2.0 持仓诊断后端与数据管道子批 1～4 已在 `dev` 全部落地并通过宿主机 PG 18.6 全链路验收，已完成项均从本表移除；云端 `/srv/getrich` 保持 V1 `v1.0.0` 原封不动，待授权后按切换指南执行升级）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md) 与 [V2 发布切换指南](../guides/v2-release-cutover.md)。
+基线核对：**2026-12-14**（V2.0 持仓诊断后端与数据管道子批 1～4 及 `065` 增量迁移已在 `dev` 落地，已完成项均从本表移除；云端 `/srv/getrich` 保持 V1 基线原封不动，待按切换指南执行升级）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md) 与 [V2 发布切换指南](../guides/v2-release-cutover.md)。
 
 ---
 
@@ -12,7 +12,7 @@ V1 后端代码、晨间 T+1 日更调度（`09:00/12:30/14:15`）、长期逻�
 
 | 待跟进项 | 完成条件与验收门禁 |
 | --- | --- |
-| **云端 V1→V2 授权切换与异机备份拉回** | V2.0 代码、65 条迁移与隔离克隆演练已就绪；待用户授权切换窗口后按 [V2 发布切换指南](../guides/v2-release-cutover.md) 备份、迁移 `057`～`064`、推进首日 `diag-publication-v4` 并切换 `current/{etl,app}`。米筐授权已确认到期自动续期；云端 `/srv/getrich/state/backups/` 最新滚动 `.dump` 需持续定期拉回异机留存独立副本。 |
+| **云端 V1→V2 授权切换与异机备份拉回** | V2.0 代码、66 条迁移（含 `065`）与隔离克隆演练已就绪；待切换窗口按 [V2 发布切换指南](../guides/v2-release-cutover.md) 备份、迁移 `057`～`065`、推进首日 `diag-publication-v4` 并切换 `current/{etl,app}`。米筐授权已确认到期自动续期；云端 `/srv/getrich/state/backups/` 最新滚动 `.dump` 需持续定期拉回异机留存独立副本。 |
 | **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前联调期为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP `:8080`；境内域名 ICP 备案完成后，按 `api.<domain>` 签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
 
 ---

@@ -1,6 +1,6 @@
 # 多用户持仓诊断 V2.0 发布切换指南
 
-面向执行与复核多用户持仓诊断 V1（`v1.0.0`，57 迁移、`diag-publication-v3`）向 V2.0（`v2.0.0`，65 迁移、`diag-publication-v4` + 全市场回放封存 `pa12-universe-v2`）升级切换的运维与开发维护者。状态：**现行发布切换指南**（2026-12-03 已在宿主机 PostgreSQL 18.6 + TimescaleDB 2.30.1 完成 57→65 增量迁移、存量 V1 兼容、连续 2 日 `v4` 日更、I09 5×100 压测及 TimescaleDB 备份回滚全链路隔离演练；云端生产库尚未执行切换）。
+面向执行与复核多用户持仓诊断 V1（`v1.0.0` / `v1.0.1`，57 迁移、`diag-publication-v3`）向 V2.0（`v2.0.0`，66 迁移、`diag-publication-v4` + 全市场回放封存 `pa12-universe-v2`）升级切换的运维与开发维护者。状态：**现行发布切换指南**（2026-12-03 已在宿主机 PostgreSQL 18.6 + TimescaleDB 2.30.1 完成 57→65 增量迁移、存量 V1 兼容、连续 2 日 `v4` 日更、I09 5×100 压测及 TimescaleDB 备份回滚全链路隔离演练；2026-12-11 追加纯元数据 `O(1)` 迁移 `065_option_greeks_precision.sql`，现行切换为 57→66；云端生产库尚未执行切换）。
 
 共享的 `/srv/getrich` 目录布局、`app`/`etl` 构建差异、最小权限环境拆分（`api-prod.env` / `data-prod.env`）、晨间 T+1 定时窗口与反向代理加固见 [V1 发布切换指南](v1-release-cutover.md)；V2 全部接口契约见 [持仓诊断 API 调用指南](diagnosis-api.md)。真实域名、公网 IP、密钥与供应商凭证仅在仓外维护，严禁写入仓库（见 [D-019](../../.agents/brain/DECISIONS.md#d-019)）。
 
@@ -18,19 +18,19 @@
 
 ---
 
-## 2. 数据库增量迁移（`057`～`064`）
+## 2. 数据库增量迁移（`057`～`065`）
 
 先在维护窗口停止 `getrich-api.service` 与 `getrich-v1-daily.timer`，防止切换期间出现并发写入或老版本应用读写新 schema。随后在 V2 的 `etl` 目录执行迁移：
 
 ```bash
-# 1. 预检将要应用的 8 条增量迁移（不写库）
+# 1. 预检将要应用的 9 条增量迁移（不写库）
 /srv/getrich/releases/<v2_id>/etl/.venv/bin/gr-db migrate --target pg --dry-run
 
-# 2. 应用 057..064（幂等，自动写入 ops.schema_migrations）
+# 2. 应用 057..065（幂等，自动写入 ops.schema_migrations）
 /srv/getrich/releases/<v2_id>/etl/.venv/bin/gr-db migrate --target pg
 ```
 
-本次增量迁移清单（8 条，完成后总计 **65 条**）：
+本次增量迁移清单（9 条，完成后总计 **66 条**）：
 
 | 迁移文件 | 变更要点 |
 |---|---|
@@ -42,12 +42,13 @@
 | `062_drop_legacy_tables.sql` | 清理 `007_insight` 遗留表/视图、`ops.{users,api_keys}`、`app.signal_batches` 与空连续聚合 |
 | `063_diag_replay_universe.sql` | 新增全市场回放封存表 `diag.replay_universe_manifest`、`diag.replay_universe_member`、`diag.benchmark_version_binding` 与校验函数 |
 | `064_diag_v2_finalization.sql` | 新增 `diag.portfolio_snapshot.{status, result_payload}`、扩展 `diag.diagnosis_run.status` 为 `VARCHAR(24)`、原子切换活跃口径 `v1-model-20261031 -> v2-full-20261201`（含 M11 阈值参数） |
+| `065_option_greeks_precision.sql` | 扩展 `market.option_greeks_1d` 的 `theta` / `vega` / `rho` 至 `NUMERIC(20,8)`（同小数位纯元数据 `O(1)` 变更，不重写表） |
 
 迁移完成后执行只读核验：
 
 ```sql
 SELECT count(*), max(file_name) FROM ops.schema_migrations;
--- 预期：65 | 064_diag_v2_finalization.sql
+-- 预期：66 | 065_option_greeks_precision.sql
 
 SELECT spec_version, is_active FROM diag.spec_version ORDER BY spec_version;
 -- 预期：v1-hist-20260901=f, v1-model-20261031=f, v2-full-20261201=t
@@ -112,16 +113,16 @@ WHERE status IS NULL AND result_payload IS NULL;
 ```mermaid
 flowchart TD
     Pre["升级前: 校验 57 迁移 + 全库 pg_dump -Fc + pg_restore --list"] --> Stop["停 getrich-api 与日更 timer"]
-    Stop --> Mig["执行 057..064 迁移 (总计 65 条)"]
+    Stop --> Mig["执行 057..065 迁移 (总计 66 条)"]
     Mig --> Daily["切 current/etl + 前台跑首日 v4 日更并验 valid=true"]
     Daily --> Live["切 current/app + 启 API 与 timer + 深度复验"]
     Live -- "仅需秒级止血" --> L1["L1: 设 GETRICH_DIAG_PUBLICATIONS_ENABLED=false 重启 API"]
-    Live -- "必须退回 V1" --> L2["L2 禁令: 严禁将 V1 代码直连 65 迁移库"]
+    Live -- "必须退回 V1" --> L2["L2 禁令: 严禁将 V1 代码直连 66 迁移库"]
     L2 --> L3["L3 完整还原: 新建空库 -> timescaledb_pre_restore -> pg_restore -> timescaledb_post_restore -> 验 57 迁移后切回 v1.0.0"]
 ```
 
 1. **L1 仅关闭诊断入口（秒级止血）**：将 `/srv/getrich/config/api-prod.env` 中的 `GETRICH_DIAG_PUBLICATIONS_ENABLED=false` 并重启 `getrich-api.service`（不影响已有日更与备份）。
-2. **L2 禁止直接用 V1 代码连接 65 迁移库**：因 `062` 已移除旧表且 `064` 已将活跃口径切为 `v2-full-20261201`，**不得**直接把 `/srv/getrich/current/{app,etl}` 指回 `v1.0.0` 并继续读写已升至 65 迁移的库；若需回退至 V1，必须走 L3 从升级前逻辑备份恢复。
+2. **L2 禁止直接用 V1 代码连接 66 迁移库**：因 `062` 已移除旧表且 `064` 已将活跃口径切为 `v2-full-20261201`，**不得**直接把 `/srv/getrich/current/{app,etl}` 指回 `v1.0.0` 并继续读写已升至 66 迁移的库；若需回退至 V1，必须走 L3 从升级前逻辑备份恢复。
 3. **L3 完整回退至升级前 V1 备份（TimescaleDB 强制规程）**：
    - 严禁直接覆盖损坏中的生产库；先停止 `getrich-api.service` 与 `getrich-v1-daily.timer`，在同实例创建全新目标库（或重命名现库后重建 `getrich`）。
    - **必须按 TimescaleDB 官方顺序执行 `pre_restore` → `pg_restore` → `post_restore`**（缺 `timescaledb_pre_restore()` 会触发 `ONLY option not supported on hypertable operations` 导致超表外键恢复失败；凭证通过 `PGPASSWORD` 环境变量传入，不写入命令行）：
