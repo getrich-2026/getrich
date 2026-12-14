@@ -6,7 +6,7 @@
 
 - **Codex**：直接读取本文件；修改子目录前检查沿途是否有更具体的 `AGENTS.md`。
 - **Claude Code**（v2.1.277+）：同样直接读取本文件。仓库及上级目录不得出现 `CLAUDE.md`、`.claude/CLAUDE.md` 或 `CLAUDE.local.md`，否则它会改读这些文件、**不再读本文件**；个人指令写 `~/.claude/CLAUDE.md`。`.claude/settings.json`（共享）与 `.claude/settings.local.json`（个人，gitignore）只管 Claude 权限。
-- **Antigravity**：Always On 入口 `.agents/rules/project.md` 引用本文件。
+- **Antigravity**：原生自动发现本文件；修改子目录前检查沿途是否有更具体的 `AGENTS.md`。
 - `.agents/brain/` 是状态目录，按第 7 节主动读取，工具不会自动发现。规则只改本文件，各入口保持简短。
 - 默认由主 Agent 完成工作，不设固定多 Agent 流水线。
 
