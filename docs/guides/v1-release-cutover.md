@@ -267,7 +267,7 @@ flowchart LR
 | 诊断提交与幂等 | 提交三股样本 `POST /v1/diagnosis/snapshots`（原键重放一次） | 首次 `201`、重放 `200`、`calibrated: false` |
 | 鉴权与请求 ID | 未登录访问私有接口；跨用户访问他人快照 | 未登录 `401` 且 `request_id == X-Request-Id`；跨用户 `403` |
 | 路由收敛与边界 | 访问 `/v1/backtest-jobs/backtest`；外网访问 `/metrics` | 回测路由 `404`；外网 `/metrics` 返回 `403` |
-| 账号清理 | 停用临时验收账号后用原 token 再请求 | 被 `401` 拦截 |
+| 账号清理 | 停用临时验收账号（`is_active = false`）后尝试 `/v1/auth/login` 与 `/v1/auth/refresh` | 立即返回 `401`（当前 `require_user()` 为无状态 JWT 验签，已签发未过期 `access_token` 随 TTL 失效；实时校验见 [待决问题](../plans/backlog.md#1-线上运行期持续关注项srvgetrich)） |
 
 ### 6.3 异常回退策略
 
@@ -275,4 +275,4 @@ flowchart LR
 |---|---|---|
 | **仅关闭诊断入口** | 在 `api-prod.env` 设 `GETRICH_DIAG_PUBLICATIONS_ENABLED=false` 并重启 `getrich-api.service` | 不影响日更与备份 |
 | **回退后端代码** | 用 `ln -sfn` 将 `current/app` 指回上一版兼容 schema 的 `releases/<prev_id>/app` 并重启 | 严禁删表、逆改 `ops.schema_migrations` 或覆盖生产库 |
-| **需要数据库恢复** | 先用逻辑备份恢复至全新隔离库核对，再另审切换方案 | 绝不在现库上直接覆盖还原 |
+| **需要数据库恢复** | 先用逻辑备份恢复至全新隔离库核对（须按 [V2 发布切换指南 §5](v2-release-cutover.md#5-分级回退与-timescaledb-恢复规程) 执行 `pre_restore` → `pg_restore` → `post_restore` → 补挂 `054` 内部表触发器 + `ANALYZE` 并验证 `publication_is_valid() = t`），再另审切换方案 | 绝不在现库上直接覆盖还原 |

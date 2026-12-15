@@ -2,17 +2,18 @@
 
 面向安排工作的项目维护者。本文只保留未关闭、可落实的实现缺口与待定口径，不是已批准的实施计划，不授权变更 API、schema、依赖或工作库。
 
-基线核对：**2026-12-14**（V2.0 持仓诊断后端与数据管道子批 1～4 及 `065` 增量迁移已在 `dev` 落地，已完成项均从本表移除；云端 `/srv/getrich` 保持 V1 基线原封不动，待按切换指南执行升级）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md) 与 [V2 发布切换指南](../guides/v2-release-cutover.md)。
+基线核对：**2026-12-15**（云端 `/srv/getrich` 已完成 V1→V2.0 升级切流与全链路验收并封版 `v2.0.0`：66 条迁移、`diag-publication-v4` + 全市场回放封存 `pa12-universe-v2`、L3 灾备还原验证；已完成项均从本表移除）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md) 与 [V2 发布切换指南](../guides/v2-release-cutover.md)。
 
 ---
 
 ## 1. 线上运行期持续关注项（`/srv/getrich`）
 
-V1 后端代码、晨间 T+1 日更调度（`09:00/12:30/14:15`）、长期逻辑备份（`run-backup.py`）、全面健康巡检（`run-health.py`）与 Nginx 公网反向代理均已上线稳定运行；当前保留以下运行期跟进项：
+V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`diag-publication-v4` + `pa12-universe-v2`）、长期逻辑备份（`run-backup.py`）、全面健康巡检（`run-health.py`）与 Nginx 公网反向代理均已上线稳定运行；当前保留以下运行期跟进项：
 
 | 待跟进项 | 完成条件与验收门禁 |
 | --- | --- |
-| **云端 V1→V2 授权切换与异机备份拉回** | V2.0 代码、66 条迁移（含 `065`）与隔离克隆演练已就绪；待切换窗口按 [V2 发布切换指南](../guides/v2-release-cutover.md) 备份、迁移 `057`～`065`、推进首日 `diag-publication-v4` 并切换 `current/{etl,app}`。米筐授权已确认到期自动续期；云端 `/srv/getrich/state/backups/` 最新滚动 `.dump` 需持续定期拉回异机留存独立副本。 |
+| **停用账号即时拦截与 JWT 有效期收紧（外测前安全加固）** | `gr_api/deps.py::require_user()` 当前仅做无状态 JWT 验签，账号置 `is_active = false` 后 `/v1/auth/login` 与 `/v1/auth/refresh` 立即返 `401`，但已签发未过期 `access_token`（默认 `JWT_EXPIRE_MINUTES=1440`）仍可访问至过期。开放外测前须按高风险安全/并发变更单独审批实施：以独立短连接在 `consistent_read()` 之前校验 `app.users.is_active`（严禁复用 `get_db` 连接破坏 `TransactionStatus.IDLE` 断言，并保持离线测试兼容）；同步在前端接入 `/v1/auth/refresh` 后将生产 `JWT_EXPIRE_MINUTES` 收紧至 30～60 分钟。 |
+| **异机备份拉回与自动化同步** | 米筐授权已确认到期自动续期；云端 `/srv/getrich/state/backups/` 最新滚动 `.dump` 需持续定期拉回异机留存独立副本，后续开放真实用户前补齐自动异地同步（灾备还原严格按 [V2 发布切换指南 §5](../guides/v2-release-cutover.md#5-分级回退与-timescaledb-恢复规程) 补挂 `054` 内部表触发器并执行 `ANALYZE;`）。 |
 | **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前联调期为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP `:8080`；境内域名 ICP 备案完成后，按 `api.<domain>` 签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
 
 ---

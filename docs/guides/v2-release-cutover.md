@@ -1,6 +1,6 @@
 # 多用户持仓诊断 V2.0 发布切换指南
 
-面向执行与复核多用户持仓诊断 V1（`v1.0.0` / `v1.0.1`，57 迁移、`diag-publication-v3`）向 V2.0（`v2.0.0`，66 迁移、`diag-publication-v4` + 全市场回放封存 `pa12-universe-v2`）升级切换的运维与开发维护者。状态：**现行发布切换指南**（2026-12-03 已在宿主机 PostgreSQL 18.6 + TimescaleDB 2.30.1 完成 57→65 增量迁移、存量 V1 兼容、连续 2 日 `v4` 日更、I09 5×100 压测及 TimescaleDB 备份回滚全链路隔离演练；2026-12-11 追加纯元数据 `O(1)` 迁移 `065_option_greeks_precision.sql`，现行切换为 57→66；云端生产库尚未执行切换）。
+面向执行与复核多用户持仓诊断 V1（`v1.0.0` / `v1.0.1`，57 迁移、`diag-publication-v3`）向 V2.0（`v2.0.0`，66 迁移、`diag-publication-v4` + 全市场回放封存 `pa12-universe-v2`）升级切换的运维与开发维护者。状态：**现行发布切换指南**（2026-12-03 已在宿主机完成隔离演练；**2026-12-15 已在云端生产库完成 57→66 增量迁移、首次全市场 `diag-publication-v4` + `pa12-universe-v2` 发布、V2 深度复验与真实 TimescaleDB L3 还原验证，正式封版 `v2.0.0`**）。
 
 共享的 `/srv/getrich` 目录布局、`app`/`etl` 构建差异、最小权限环境拆分（`api-prod.env` / `data-prod.env`）、晨间 T+1 定时窗口与反向代理加固见 [V1 发布切换指南](v1-release-cutover.md)；V2 全部接口契约见 [持仓诊断 API 调用指南](diagnosis-api.md)。真实域名、公网 IP、密钥与供应商凭证仅在仓外维护，严禁写入仓库（见 [D-019](../../.agents/brain/DECISIONS.md#d-019)）。
 
@@ -90,7 +90,7 @@ WHERE status IS NULL AND result_payload IS NULL;
 | **存量 V1 详情与分享** | 抽样读 V1 `/result`、`/report` 与旧 `GET /share/{token}/report` | 全部 `200`；公开分享带 `Cache-Control: no-store` |
 | **V2 提交与冻结读取** | `POST /snapshots`（同键重放）→ `GET /result` / `GET /report` | 提交 `201`/重放 `200`；`spec_version="v2-full-20261201"`、含 `blindspots`/`profile`；`kind="instrument"` 返回 `holdings` + `instrument_facts` |
 | **V2 分享脱敏与撤销** | `POST /share` → 匿名读 `/share/{token}/report` → 跨用户/本人 `DELETE /share/{token}` → 再读公开报告 | 公开报告 `200`（`no-store`，不含代码/名称/`instrument_id`/`instrument_facts`/方案标签）；跨用户删 `403`、本人删 `200`（重复幂等返首次 `revoked_at`）；撤销后公开读返 `404`（`share token revoked`） |
-| **验收清理** | 停用受控测试账号后持原 token 请求 | 被 `401` 拦截 |
+| **验收清理** | 停用受控测试账号（`is_active = false`）后尝试 `/v1/auth/login` 与 `/v1/auth/refresh` | 立即返回 `401`（注：当前 `require_user()` 为无状态 JWT 验签，已签发未过期 `access_token` 随 TTL 自然失效；实时 `is_active` 拦截列为外测前安全加固项，见 [待决问题](../plans/backlog.md#1-线上运行期持续关注项srvgetrich)） |
 
 ### 本机隔离演练实测参考（2026-12-03，macOS / PostgreSQL 18.6 + TimescaleDB 2.30.1）
 
@@ -118,14 +118,14 @@ flowchart TD
     Daily --> Live["切 current/app + 启 API 与 timer + 深度复验"]
     Live -- "仅需秒级止血" --> L1["L1: 设 GETRICH_DIAG_PUBLICATIONS_ENABLED=false 重启 API"]
     Live -- "必须退回 V1" --> L2["L2 禁令: 严禁将 V1 代码直连 66 迁移库"]
-    L2 --> L3["L3 完整还原: 新建空库 -> timescaledb_pre_restore -> pg_restore -> timescaledb_post_restore -> 验 57 迁移后切回 v1.0.0"]
+    L2 --> L3["L3 完整还原: 新建空库 -> pre_restore -> pg_restore -> post_restore -> 补挂 054 触发器 + ANALYZE -> 验有效后切回"]
 ```
 
 1. **L1 仅关闭诊断入口（秒级止血）**：将 `/srv/getrich/config/api-prod.env` 中的 `GETRICH_DIAG_PUBLICATIONS_ENABLED=false` 并重启 `getrich-api.service`（不影响已有日更与备份）。
 2. **L2 禁止直接用 V1 代码连接 66 迁移库**：因 `062` 已移除旧表且 `064` 已将活跃口径切为 `v2-full-20261201`，**不得**直接把 `/srv/getrich/current/{app,etl}` 指回 `v1.0.0` 并继续读写已升至 66 迁移的库；若需回退至 V1，必须走 L3 从升级前逻辑备份恢复。
 3. **L3 完整回退至升级前 V1 备份（TimescaleDB 强制规程）**：
    - 严禁直接覆盖损坏中的生产库；先停止 `getrich-api.service` 与 `getrich-v1-daily.timer`，在同实例创建全新目标库（或重命名现库后重建 `getrich`）。
-   - **必须按 TimescaleDB 官方顺序执行 `pre_restore` → `pg_restore` → `post_restore`**（缺 `timescaledb_pre_restore()` 会触发 `ONLY option not supported on hypertable operations` 导致超表外键恢复失败；凭证通过 `PGPASSWORD` 环境变量传入，不写入命令行）：
+   - **必须按 TimescaleDB 官方顺序执行 `pre_restore` → `pg_restore` → `post_restore` → 补挂 `054` 内部表触发器 + `ANALYZE`**（缺 `timescaledb_pre_restore()` 会触发 `ONLY option not supported on hypertable operations` 导致超表外键恢复失败；`CREATE EXTENSION timescaledb` 先于 `pg_restore` 创建的 3 张 `_timescaledb_internal` 统计表 `bgw_job_stat`、`bgw_job_stat_history`、`bgw_policy_chunk_stats` 不包含在逻辑备份的用户对象中，还原后会缺少 `diag_chunk_truncate` 触发器并导致 `diag.publication_is_valid()` 返回 `f`，必须重跑一次 `054` 的幂等挂载块；凭证通过 `PGPASSWORD` 环境变量传入，不写入命令行）：
 
 ```bash
 # 1. 在新库启用扩展并进入 TimescaleDB 恢复模式
@@ -137,13 +137,39 @@ psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> \
 pg_restore -h 127.0.0.1 -p 5432 -U quant -d <restore_db> --no-owner \
   /srv/getrich/state/backups/<v1-pre-upgrade.dump>
 
-# 3. 退出恢复模式并重建 TimescaleDB 内部元数据
-psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> \
-  -c "SELECT timescaledb_post_restore();"
+# 3. 退出恢复模式、补挂 054 幂等触发器（覆盖扩展自带 3 张 _timescaledb_internal 统计表）并刷新优化器统计
+psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> -v ON_ERROR_STOP=1 <<'SQL'
+SELECT timescaledb_post_restore();
 
-# 4. 校验 57 迁移与抽样行数
-psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> \
-  -c "SELECT count(*), max(file_name) FROM ops.schema_migrations;"
+DO $$
+DECLARE r RECORD;
+BEGIN
+ FOR r IN SELECT n.nspname, c.relname FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = '_timescaledb_internal' AND c.relkind = 'r'
+ LOOP
+  EXECUTE format(
+   'CREATE OR REPLACE TRIGGER diag_chunk_truncate BEFORE TRUNCATE ON %I.%I '
+   'FOR EACH STATEMENT EXECUTE FUNCTION diag.guard_input_write(''*'')',
+   r.nspname, r.relname
+  );
+ END LOOP;
+END $$;
+
+ANALYZE;
+SQL
+
+# 4. 校验迁移基线、事件触发器与最新诊断发布有效性
+psql -h 127.0.0.1 -p 5432 -U quant -d <restore_db> -v ON_ERROR_STOP=1 <<'SQL'
+SELECT count(*), max(file_name) FROM ops.schema_migrations;
+
+SELECT evtname, evtenabled FROM pg_event_trigger WHERE evtname = 'diag_new_internal_table';
+
+SELECT data_version_id, contract_version, diag.publication_is_valid(data_version_id) AS valid
+FROM diag.data_publication
+ORDER BY publication_seq DESC
+LIMIT 1;
+SQL
 ```
 
-   - 核验 `57 | 056_diag_enhanced_metrics.sql`、最新 `diag-publication-v3` 有效且快照/行情行数吻合后，将 `/srv/getrich/current/{app,etl}` `ln -sfn` 指回 `v1.0.0` 发布目录并重启服务。
+   - 核验 `ops.schema_migrations` 与目标备份一致（回退 V1 为 `57 | 056_diag_enhanced_metrics.sql`）、`diag_new_internal_table` 事件触发器已启用、最新 `diag.data_publication` 的 `valid = t` 且快照/行情行数吻合后，再将 `/srv/getrich/current/{app,etl}` `ln -sfn` 指回目标发布目录并重启服务。
