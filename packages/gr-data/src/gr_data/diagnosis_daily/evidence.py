@@ -117,11 +117,16 @@ def scope_queries(ids: list[int], start: date, day: date) -> dict[str, tuple[Lit
             ),
             (start, day),
         ),
+        # 超表多 chunk 下 DISTINCT ON + ANY(%s) 会跨全部分区做 Merge Append；
+        # 改用 LATERAL + LIMIT 1 逐标的走主键索引，结果与排序完全等价。
         "fundamental.valuation_1d": (
             (
-                "SELECT DISTINCT ON (instrument_id) * FROM fundamental.valuation_1d "
-                "WHERE instrument_id=ANY(%s) AND trading_day<=%s ORDER BY "
-                "instrument_id,trading_day DESC"
+                "SELECT v.* FROM (SELECT DISTINCT unnest(%s::bigint[]) AS instrument_id) u "
+                "CROSS JOIN LATERAL ("
+                "SELECT * FROM fundamental.valuation_1d v "
+                "WHERE v.instrument_id=u.instrument_id AND v.trading_day<=%s "
+                "ORDER BY v.trading_day DESC LIMIT 1"
+                ") v ORDER BY v.instrument_id"
             ),
             (ids, day),
         ),
