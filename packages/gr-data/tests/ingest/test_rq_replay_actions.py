@@ -101,17 +101,81 @@ def test_coverage_boundary_and_cutoff():
 
 
 @pytest.mark.parametrize(
-    "plans",
+    ("plans", "pattern"),
     [
-        [],
-        [INFO, INFO],
-        [dict(INFO, special_dividend=True)],
-        [dict(INFO, effective_date="2024-05-09")],
+        ([], "unique"),
+        ([INFO, INFO], "unique"),
+        ([dict(INFO, special_dividend=True)], "unique"),
+        ([dict(INFO, effective_date=None)], "Invalid RiceQuant event date"),
+        ([dict(INFO, effective_date="not-a-date")], "Invalid isoformat string"),
     ],
 )
-def test_pure_split_rejects_invalid_plan(plans):
-    with pytest.raises(ValueError, match="unique|quarter"):
+def test_pure_split_rejects_invalid_plan(plans, pattern):
+    with pytest.raises(ValueError, match=pattern):
         normalize(split=[SPLIT], info=plans)
+
+
+def test_dividend_info_skips_missing_ex_date_but_split_still_requires_match():
+    no_ex_cash = dict(
+        INFO,
+        ex_dividend_date=None,
+        dividend_type="cash only",
+        dividend_transferred_share=None,
+    )
+    early_no_ex_share = dict(
+        INFO,
+        order_book_id="000001.XSHE",
+        ex_dividend_date=None,
+        effective_date="2016-12-31",
+        info_date="2017-05-01",
+    )
+    (row,) = normalize(split=[SPLIT], info=[early_no_ex_share, no_ex_cash, INFO])
+    assert row[:2] == (date(2023, 12, 31), date(2024, 5, 6))
+    assert row[-1] == Decimal("0.2")
+
+    # 覆盖期内携带送转权益的实施方案缺 ex_dividend_date 时，即使 rq_split 同步缺失也必须拦截。
+    with pytest.raises(ValueError, match="Missing ex-date"):
+        normalize(split=[], info=[dict(INFO, ex_dividend_date=None)])
+
+    with pytest.raises(ValueError, match="Missing ex-date"):
+        normalize(split=[SPLIT], info=[dict(INFO, ex_dividend_date=None)])
+
+    # 若存在真实 split 但对应的 dividend_info 方案为非送转/缺失，唯一匹配门禁仍兜底拦截。
+    with pytest.raises(ValueError, match="unique"):
+        normalize(split=[SPLIT], info=[no_ex_cash])
+
+    for bad_ex in ("", "not-a-date"):
+        with pytest.raises(ValueError, match="isoformat"):
+            normalize(split=[SPLIT], info=[dict(INFO, ex_dividend_date=bad_ex)])
+
+
+def test_split_accepts_non_quarter_end_effective_date():
+    same_day_split = dict(SPLIT, payable_date="2024-05-10")
+    restructure = dict(INFO, effective_date="2024-04-18", info_date="2024-05-06")
+    (row,) = normalize(split=[same_day_split], info=[restructure])
+    assert row[:2] == (date(2024, 4, 18), date(2024, 5, 6))
+    assert row[2:] == (
+        date(2024, 5, 9),
+        date(2024, 5, 10),
+        None,
+        date(2024, 5, 10),
+        None,
+        Decimal("0.2"),
+    )
+
+    # 同除权日下季末现金分红与非季末转增各自保留，摘要可稳定计算，且严格按 info_date 截断。
+    combined = normalize([CASH], [same_day_split], [restructure])
+    assert [item[:2] for item in combined] == [
+        (date(2023, 12, 31), date(2024, 5, 6)),
+        (date(2024, 4, 18), date(2024, 5, 6)),
+    ]
+    assert compute_stock_slice_sha256(42, combined) == compute_stock_slice_sha256(
+        42, list(reversed(combined))
+    )
+    future_restructure = dict(restructure, info_date="2024-05-08")
+    assert normalize([CASH], [same_day_split], [future_restructure], through=THROUGH) == [
+        combined[0]
+    ]
 
 
 def test_pure_split_uses_implemented_quarter():

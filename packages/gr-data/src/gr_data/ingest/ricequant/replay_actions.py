@@ -125,7 +125,23 @@ def normalize_rq_dividends(
         if row["event_procedure"] == "方案实施":
             ex = _optional_date(row["ex_dividend_date"])
             if ex is None:
-                raise ValueError("Missing ex-date for RiceQuant implemented plan")
+                info_date = _optional_date(row["info_date"])
+                if info_date is not None:
+                    if info_date < RQ_COVERAGE_START:
+                        continue
+                else:
+                    effective = _optional_date(row["effective_date"])
+                    if effective is not None and effective < date(RQ_COVERAGE_START.year - 1, 1, 1):
+                        continue
+                if row["special_dividend"] is False and (
+                    "share" in str(row["dividend_type"])
+                    or any(
+                        _number(row[field] or 0) > 0
+                        for field in ("dividend_bonus_share", "dividend_transferred_share")
+                    )
+                ):
+                    raise ValueError("Missing ex-date for RiceQuant implemented share plan")
+                continue
             if ex >= RQ_COVERAGE_START:
                 info[row["order_book_id"], ex].append(row)
 
@@ -155,10 +171,8 @@ def normalize_rq_dividends(
             )
             if decimal.divide(amount, Decimal(10)) != shares:
                 continue
-            period = _date(plan["effective_date"])
-            if (period.month, period.day) not in _QUARTER_ENDS:
-                raise ValueError(f"Invalid RiceQuant split quarter: {code} {ex}")
-            candidates.append((period, _date(plan["info_date"])))
+            # 真实转增（如重整计划/其他分红/对价）的 effective_date 可为非季末日，仅校验合法日期。
+            candidates.append((_date(plan["effective_date"]), _date(plan["info_date"])))
         if len(candidates) != 1:
             raise ValueError(f"Expected unique RiceQuant split implementation: {code} {ex}")
         key = candidates[0]
