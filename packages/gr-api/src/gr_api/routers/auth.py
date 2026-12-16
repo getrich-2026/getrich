@@ -8,12 +8,13 @@ import secrets
 from datetime import datetime, timezone as tz
 
 import bcrypt
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 from gr_api.auth import create_token
 from gr_api.config import ApiSettings, WebConfig
 from gr_api.deps import get_db, get_settings, request_id
 from gr_api.errors import BadRequest, Unauthorized
 from gr_api.response import success
+from gr_api.services import telemetry as telemetry_svc
 from gr_data.db import DictConnection
 from pydantic import BaseModel, Field
 
@@ -139,9 +140,13 @@ async def _authenticate_via_users_fallback(db: DictConnection, email: str) -> di
 @router.post("/login")
 async def login(
     body: LoginRequest,
-    db: DictConnection = Depends(get_db),
+    # scope="function" 确保 handler 返回后即归还数据库连接，避免后台埋点在单槽池下自锁。
+    db: DictConnection = Depends(get_db, scope="function"),
     rid: str = Depends(request_id),
     settings: ApiSettings = Depends(get_settings),
+    # 必须保持裸 BackgroundTasks 注解（不可改为 Union）以触发 FastAPI 自动注入，
+    # 同时保留默认 None 以兼容单测直接按关键字调用 login()。
+    background_tasks: BackgroundTasks = None,  # type: ignore[assignment]
 ):
     """Authenticate with email + password, return a JWT access token.
 
@@ -169,6 +174,13 @@ async def login(
             expires_in=settings.web.jwt_expire_minutes * 60,
         )
         refresh_token_val = await create_refresh_token(user_id, db, settings.web)
+        if background_tasks is not None:
+            background_tasks.add_task(
+                telemetry_svc.record_server_event_detached,
+                event_name="auth.login",
+                user_id=user_id,
+                request_id=rid,
+            )
 
         return success(
             {
@@ -200,6 +212,13 @@ async def login(
         expires_in=settings.web.jwt_expire_minutes * 60,
     )
     refresh_token_val = await create_refresh_token(user_id, db, settings.web)
+    if background_tasks is not None:
+        background_tasks.add_task(
+            telemetry_svc.record_server_event_detached,
+            event_name="auth.login",
+            user_id=user_id,
+            request_id=rid,
+        )
 
     return success(
         {
@@ -224,9 +243,11 @@ async def login(
 @router.post("/register")
 async def register(
     body: RegisterRequest,
-    db: DictConnection = Depends(get_db),
+    db: DictConnection = Depends(get_db, scope="function"),
     rid: str = Depends(request_id),
     settings: ApiSettings = Depends(get_settings),
+    # 同 login：保持裸 BackgroundTasks 注解供 FastAPI 注入，默认 None 兼容直接调用测试。
+    background_tasks: BackgroundTasks = None,  # type: ignore[assignment]
 ):
     """Register a new user account. Returns a JWT so the user is logged in immediately.
 
@@ -292,6 +313,13 @@ async def register(
         expires_in=settings.web.jwt_expire_minutes * 60,
     )
     refresh_token_val = await create_refresh_token(user_id, db, settings.web)
+    if background_tasks is not None:
+        background_tasks.add_task(
+            telemetry_svc.record_server_event_detached,
+            event_name="auth.register",
+            user_id=user_id,
+            request_id=rid,
+        )
 
     return success(
         {

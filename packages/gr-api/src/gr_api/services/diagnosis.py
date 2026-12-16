@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import re
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import date, datetime
@@ -2864,12 +2865,30 @@ async def create_share_token(
     return {"token": row["token"], "expires_at": row["expires_at"].isoformat()}
 
 
+_last_revoked_share_meta: ContextVar[tuple[UUID | None, bool] | None] = ContextVar(
+    "diagnosis_last_revoked_share_meta", default=None
+)
+
+
+def reset_last_revoked_share_meta() -> None:
+    """路由层在调用 ``revoke_share_token`` 前清零本次请求的撤销元信息。"""
+    _last_revoked_share_meta.set(None)
+
+
+def consume_last_revoked_share_meta() -> tuple[UUID | None, bool] | None:
+    """取出并清空最近一次 ``revoke_share_token`` 的 ``(snapshot_id, newly_revoked)``。"""
+    meta = _last_revoked_share_meta.get()
+    _last_revoked_share_meta.set(None)
+    return meta
+
+
 async def revoke_share_token(db: DictConnection, token: str, *, user_id: str) -> dict[str, str]:
     """锁定分享凭证并校验归属，重复撤销沿用首次撤销时间。"""
     async with db.transaction(), db.cursor() as cur:
         await cur.execute(
             """
-            SELECT t.token, t.created_by, t.revoked_at, s.user_id AS snapshot_user_id
+            SELECT t.token, t.snapshot_id, t.created_by, t.revoked_at,
+                   s.user_id AS snapshot_user_id
             FROM diag.share_token t
             JOIN diag.portfolio_snapshot s ON s.snapshot_id = t.snapshot_id
             WHERE t.token = %s
@@ -2885,7 +2904,14 @@ async def revoke_share_token(db: DictConnection, token: str, *, user_id: str) ->
             owner = row["created_by"]
         if owner is None or str(owner) != user_id:
             raise Forbidden("share token belongs to another user")
-        if row["revoked_at"] is None:
+        raw_snapshot_id = row.get("snapshot_id")
+        snapshot_id = (
+            raw_snapshot_id
+            if isinstance(raw_snapshot_id, UUID)
+            else (UUID(str(raw_snapshot_id)) if raw_snapshot_id is not None else None)
+        )
+        newly_revoked = row["revoked_at"] is None
+        if newly_revoked:
             await cur.execute(
                 """
                 UPDATE diag.share_token SET revoked_at = now()
@@ -2896,7 +2922,9 @@ async def revoke_share_token(db: DictConnection, token: str, *, user_id: str) ->
             row = await cur.fetchone()
             if row is None:
                 raise RuntimeError("share token update returned no row")
-        return {"token": row["token"], "revoked_at": row["revoked_at"].isoformat()}
+        result = {"token": row["token"], "revoked_at": row["revoked_at"].isoformat()}
+    _last_revoked_share_meta.set((snapshot_id, newly_revoked))
+    return result
 
 
 async def get_shared_report(db: DictConnection, token: str) -> dict[str, Any]:

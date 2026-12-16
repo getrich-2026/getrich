@@ -44,6 +44,7 @@ from gr_api.routers import (
     signals as signals_router,
     strategies as strategies_router,
     subscriptions as subscriptions_router,
+    telemetry as telemetry_router,
     user as user_router,
 )
 from gr_api.services import (
@@ -145,6 +146,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     # 持仓诊断挂载在 /v1/diagnosis。契约见 getrich-design/portfolio-analysis/
     # 持仓诊断_表与接口设计.md §7.1，实际前缀以此处为准。
     app.include_router(diagnosis_router.router, prefix="/v1")
+    app.include_router(telemetry_router.router, prefix="/v1")
     app.include_router(user_router.router, prefix="/v1")
     if not settings.web.v1_diagnosis_only:
         app.include_router(backtest_jobs_router.router, prefix="/v1")

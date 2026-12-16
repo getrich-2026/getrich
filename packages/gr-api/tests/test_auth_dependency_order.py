@@ -55,17 +55,22 @@ def _check_order(app: FastAPI) -> set[str]:
 def test_auth_before_business_db(tmp_path: Path, only: bool) -> None:
     env = Environment(tmp_path, {"GETRICH_V1_DIAGNOSIS_ONLY": str(only).lower()})
     checked = _check_order(create_app(load_api_settings(env)))
-    assert {"/v1/diagnosis/snapshots", "/v1/diagnosis/share/{token}", "/v1/user/orders"} <= checked
+    assert {
+        "/v1/diagnosis/snapshots",
+        "/v1/diagnosis/share/{token}",
+        "/v1/telemetry/events",
+        "/v1/user/orders",
+    } <= checked
     assert ("/v1/backtest-jobs" in checked) is not only
 
 
 def test_guard_rejects_nested_db_before_auth() -> None:
     app = FastAPI()
 
-    async def nested(db: object = Depends(get_diagnosis_db)) -> None:
+    async def nested(db: object = Depends(get_diagnosis_db, scope="function")) -> None:
         return None
 
-    @app.get("/bad-order", dependencies=[Depends(nested)])
+    @app.get("/bad-order", dependencies=[Depends(nested, scope="function")])
     async def broken(uid: str = Depends(require_admin)) -> str:
         return uid
 

@@ -28,6 +28,7 @@ dependencies = [
 
 [project.scripts]
 gr-picks = "gr_api.picks_cli:main"
+gr-telemetry = "gr_api.telemetry_cli:main"
 gr-worker = "gr_api.worker.cli:main"
 
 [tool.setuptools.packages.find]

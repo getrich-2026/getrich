@@ -249,11 +249,14 @@ async def get_current_user(
             raise Unauthorized("invalid or expired token") from exc
         if not await active_checker(parsed_uid):
             raise Unauthorized("user account is inactive or not found")
-        return str(parsed_uid)
+        uid_str = str(parsed_uid)
+        request.state.authenticated_user_id = uid_str
+        return uid_str
 
     # 开发期 mock 认证：任何人都能伪造该头，只在 GETRICH_ALLOW_MOCK_AUTH 开启时信任。
     x_user_id = request.headers.get("X-User-Id")
     if x_user_id and get_settings(request).web.allow_mock_auth:
+        request.state.authenticated_user_id = x_user_id
         return x_user_id
     return None
 

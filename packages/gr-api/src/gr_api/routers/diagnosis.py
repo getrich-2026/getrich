@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
@@ -50,10 +50,11 @@ from gr_api.schemas.diagnosis_response import (
     SpecVersionInfo,
     SpecVersionList,
 )
-from gr_api.services import diagnosis as diag_svc
+from gr_api.services import diagnosis as diag_svc, telemetry as telemetry_svc
 from gr_api.services.diagnosis_publication import consistent_read
 from gr_api.services.sse import sse_frame
 from gr_data.db import pg_pool
+from starlette.background import BackgroundTask
 
 
 if TYPE_CHECKING:
@@ -61,9 +62,9 @@ if TYPE_CHECKING:
 
 
 async def get_diagnosis_db(
-    request: Request, db: DictConnection = Depends(get_db)
+    request: Request, db: DictConnection = Depends(get_db, scope="function")
 ) -> AsyncIterator[DictConnection]:
-    """诊断借用独占连接；不复用认证事务，启用前保持原依赖契约。"""
+    """诊断借用独占连接；不复用认证事务，handler 退出即释放连接与发布锁。"""
     settings = getattr(request.app.state, "settings", None)
     if settings and settings.web.diagnosis_publications_enabled:
         async with consistent_read(db, mutation=request.method == "POST"):
@@ -124,7 +125,26 @@ class DiagnosisRoute(APIRoute):
                         issues=[ErrorIssue.model_validate(issue) for issue in issues],
                     ),
                 )
-                return JSONResponse(payload.model_dump(mode="json"), status_code=status_code)
+                background: BackgroundTask | None = None
+                if (
+                    request.method == "POST"
+                    and request.url.path.rstrip("/").endswith("/diagnosis/snapshots")
+                    and status_code != 401
+                ):
+                    auth_uid = getattr(request.state, "authenticated_user_id", None)
+                    if auth_uid:
+                        background = BackgroundTask(
+                            telemetry_svc.record_server_event_detached,
+                            event_name="diagnosis.snapshot_failed",
+                            user_id=auth_uid,
+                            request_id=payload.request_id,
+                            properties={"error_code": code, "http_status": status_code},
+                        )
+                return JSONResponse(
+                    payload.model_dump(mode="json"),
+                    status_code=status_code,
+                    background=background,
+                )
 
         return wrapped
 
@@ -193,9 +213,10 @@ async def list_snapshots(
 async def create_snapshot(
     body: SnapshotRequest,
     response: Response,
+    background_tasks: BackgroundTasks,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: str = Depends(require_user),
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """提交持仓 + 意图。
@@ -213,6 +234,32 @@ async def create_snapshot(
     response.status_code = status_code
     response.headers["Location"] = data["links"]["result"]
     _response_headers(response, data)
+    # 仅记录 201 真实新建；200 幂等重放不计入再次提交，run_status=failed 记为提交失败。
+    if status_code == 201:
+        run_status = data.get("run_status")
+        if run_status in ("succeeded", "partially_succeeded"):
+            background_tasks.add_task(
+                telemetry_svc.record_server_event_detached,
+                event_name="diagnosis.snapshot_created",
+                user_id=user_id,
+                snapshot_id=data.get("snapshot_id"),
+                request_id=rid,
+                properties={
+                    "intent": data.get("resolved_intent"),
+                    "plan_count": len(body.plans),
+                    "holding_count": sum(len(plan.holdings) for plan in body.plans),
+                    "run_status": run_status,
+                },
+            )
+        elif run_status == "failed":
+            background_tasks.add_task(
+                telemetry_svc.record_server_event_detached,
+                event_name="diagnosis.snapshot_failed",
+                user_id=user_id,
+                snapshot_id=data.get("snapshot_id"),
+                request_id=rid,
+                properties={"error_code": "run_failed", "http_status": status_code},
+            )
     return success(data, rid)
 
 
@@ -229,9 +276,10 @@ async def recompute_snapshot(
     snapshot_id: UUID,
     body: RecomputeRequest,
     response: Response,
+    background_tasks: BackgroundTasks,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: str = Depends(require_user),
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """按新的 ``options`` 基于原快照创建新快照，原快照不变（PA-14、PA-15）。
@@ -249,6 +297,18 @@ async def recompute_snapshot(
     response.status_code = status_code
     response.headers["Location"] = data["links"]["result"]
     _response_headers(response, data)
+    if status_code == 201 and data.get("run_status") in ("succeeded", "partially_succeeded"):
+        background_tasks.add_task(
+            telemetry_svc.record_server_event_detached,
+            event_name="diagnosis.snapshot_recomputed",
+            user_id=user_id,
+            snapshot_id=data.get("snapshot_id"),
+            request_id=rid,
+            properties={
+                "base_snapshot_id": str(snapshot_id),
+                "run_status": data.get("run_status"),
+            },
+        )
     return success(data, rid)
 
 
@@ -262,7 +322,7 @@ async def get_result(
     snapshot_id: UUID,
     response: Response,
     user_id: str = Depends(require_user),
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """一次性取全量结果。
@@ -284,11 +344,13 @@ async def get_result(
 )
 async def get_report(
     snapshot_id: UUID,
+    request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user_level: str | None = Query(default=None, pattern=r"^(retail|pro)$"),
     detail: str | None = Query(default=None, pattern=r"^holdings$"),
     user_id: str = Depends(require_user),
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """取渲染后报告，按**访问时**的 ``user_level`` 与可选 ``detail`` 裁剪。
@@ -299,6 +361,19 @@ async def get_report(
         db, snapshot_id, user_id=user_id, user_level=user_level, detail=detail
     )
     _response_headers(response, data)
+    # 仅在有效终态且主动访问时记录：排除 202 轮询、failed 错误页及自动刷新/预取/重试。
+    if data.get("run_status") in (
+        "succeeded",
+        "partially_succeeded",
+    ) and not telemetry_svc.is_non_interactive_request(request.headers):
+        background_tasks.add_task(
+            telemetry_svc.record_server_event_detached,
+            event_name="diagnosis.report_viewed",
+            user_id=user_id,
+            snapshot_id=snapshot_id,
+            request_id=rid,
+            properties={"user_level": user_level or "retail", "detail": detail},
+        )
     return success(data, rid)
 
 
@@ -312,7 +387,7 @@ async def get_data_quality(
     snapshot_id: UUID,
     response: Response,
     user_id: str = Depends(require_user),
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """单独取降级清单与强制声明。"""
@@ -426,7 +501,7 @@ async def stream_snapshot(
     response_model=ApiResponse[SpecVersionList],
 )
 async def list_spec_versions(
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """口径版本列表。"""
@@ -442,7 +517,7 @@ async def list_spec_versions(
     response_model=ApiResponse[SpecVersionInfo],
 )
 async def get_current_spec_version(
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """当前生效口径、阈值与协方差方法配置。
@@ -465,20 +540,30 @@ async def get_current_spec_version(
 )
 async def create_share(
     snapshot_id: UUID,
+    background_tasks: BackgroundTasks,
     user_id: str = Depends(require_user),
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """创建分享 token。"""
     data = await diag_svc.create_share_token(db, snapshot_id, user_id=user_id)
+    background_tasks.add_task(
+        telemetry_svc.record_server_event_detached,
+        event_name="diagnosis.share_created",
+        user_id=user_id,
+        snapshot_id=snapshot_id,
+        request_id=rid,
+    )
     return success(data, rid)
 
 
 @router.get("/share/{token}/report", response_model=ApiResponse[SharedReportResponse])
 async def get_shared_report(
     token: str,
+    request: Request,
     response: Response,
-    db: DictConnection = Depends(get_diagnosis_db),
+    background_tasks: BackgroundTasks,
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ) -> dict[str, Any]:
     """分享链接专用：只暴露渲染后报告，**不暴露 /result 全量数据**。"""
@@ -491,6 +576,18 @@ async def get_shared_report(
     from gr_api.services import diagnosis_presentation as presentation
 
     response.headers["Cache-Control"] = "no-store"
+    # 匿名分享浏览统一 user_id=None，绝不计入分享者复访；仅记录有效报告且非预取访问。
+    if data.get("run_status") in (
+        "succeeded",
+        "partially_succeeded",
+    ) and not telemetry_svc.is_non_interactive_request(request.headers):
+        background_tasks.add_task(
+            telemetry_svc.record_server_event_detached,
+            event_name="diagnosis.share_viewed",
+            user_id=None,
+            snapshot_id=data.get("snapshot_id"),
+            request_id=rid,
+        )
     return success(presentation.project_shared_report(data), rid)
 
 
@@ -498,13 +595,27 @@ async def get_shared_report(
 async def revoke_share(
     token: str,
     response: Response,
+    background_tasks: BackgroundTasks,
     user_id: str = Depends(require_user),
-    db: DictConnection = Depends(get_db),
+    db: DictConnection = Depends(get_db, scope="function"),
     rid: str = Depends(request_id),
 ) -> dict[str, Any]:
     """撤销当前用户拥有的分享 token。"""
     response.headers["Cache-Control"] = "private, no-store"
-    return success(await diag_svc.revoke_share_token(db, token, user_id=user_id), rid)
+    diag_svc.reset_last_revoked_share_meta()
+    result = await diag_svc.revoke_share_token(db, token, user_id=user_id)
+    meta = diag_svc.consume_last_revoked_share_meta()
+    if meta is not None:
+        revoked_snapshot_id, newly_revoked = meta
+        if newly_revoked:
+            background_tasks.add_task(
+                telemetry_svc.record_server_event_detached,
+                event_name="diagnosis.share_revoked",
+                user_id=user_id,
+                snapshot_id=revoked_snapshot_id,
+                request_id=rid,
+            )
+    return success(result, rid)
 
 
 @router.get(
@@ -513,7 +624,7 @@ async def revoke_share(
     response_model=ApiResponse[PublishedOptionsResponse],
 )
 async def get_options(
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """返回最新可用发布的声明；组合风险还需精确持仓范围准入。"""
@@ -559,7 +670,7 @@ async def search_instruments(
         description="搜索关键词：股票代码前缀/片段（如 6、600、600519、600519.SH）或中文简称",
     ),
     limit: int = Query(default=10, ge=1, le=50, description="最多返回条数，默认 10，上限 50"),
-    db: DictConnection = Depends(get_diagnosis_db),
+    db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
     """持仓录入搜索框：按代码前缀优先、名称前缀次之、模糊子串兜底查询在市沪深 A 股。"""

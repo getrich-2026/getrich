@@ -1,7 +1,7 @@
 # GetRich 当前状态
 
 读者：接续任务的 Claude／Codex／Antigravity；维护者也可用它快速定位当前状态。
-最后整理：**2026-12-15**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
+最后整理：**2026-12-16**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
 
 ## 开始任务
 
@@ -45,7 +45,7 @@
 | 优先级 | 任务 | 具体要写什么 | 价值与风险 |
 | --- | --- | --- | --- |
 | **0（当前 E1）** | **停用账号即时拦截（`require_user` 实时活跃态校验）** | 已完成收口：`deps.py`/`auth.py`/`pool.py` 独立只读短连接查 `app.users.is_active`、查询超时与取消收尾保护、JWT `payload`/`exp` 严校验，离线全量（`gr-api` 1,512 passed）与宿主 PG 真库单槽池集成验收全通；前端接 `/v1/auth/refresh` 后再收紧 `JWT_EXPIRE_MINUTES` | 消除停用/封禁账号后最长 24 小时旧 token 逃逸窗口 |
-| **1** | **外测埋点与队列统计基建（T10）** | 冻结极简事件表与查询口径：首次提交成功/放弃原因、重算/分享/撤销频次、14/28 日复访队列，以及团队/测试账号隔离标记 | 最容易漏掉但最关键：外测一开（T8），没埋点和干净分母就无法判断用户是否真的复用、在哪一步流失 |
+| **1（已完成）** | **外测埋点与队列统计基建（T10）** | 已完成收口（`066_telemetry_events.sql`）：新增 `app.users.is_internal`（`demo@getrich.io` 默认 `TRUE`）与 `app.product_events`（白名单 CHECK、匿名分享强制 `user_id IS NULL`）；接入 `POST /v1/telemetry/events`（`require_user`、`v1_diagnosis_only` 外层挂载）及服务端 `auth`/`diagnosis` 后台埋点（`scope="function"` 释放连接后再落库，严格排除幂等重放、`failed` 页、重复撤销与非主动预取/自动刷新）；提供 `gr-telemetry` CLI（独立注册漏斗 + 14/28 日广义复访/深度复用/再次提交队列，满窗/未满窗分列，默认排除内部账号与盘中未完结日）。离线全量（1,645 passed）、独立 `code-review` 修复复验及宿主 PG 18 隔离真库集成（`test_telemetry_pg_integration.py` 3/3 passed，含单槽池 `max_size=1` + `consistent_read`）全部通过 | 最容易漏掉但最关键：外测一开（T8），没埋点和干净分母就无法判断用户是否真的复用、在哪一步流失 |
 | **2** | **持仓诊断快照软删（`DELETE /v1/diagnosis/snapshots/{id}`）** | 补齐软删接口与列表过滤（[backlog.md §2](../../docs/plans/backlog.md#2-持仓诊断-v2-后续与二期待决项)） | 现在能建、能看、能撤分享，但删不掉误建的历史记录；改动很小，外测用户第一天就会碰到 |
 | **3** | **异地自动备份 + 新股年报空观察缓存** | 补轻量脚本将云端 `03:30` `.dump` 自动同步到异机/对象存储（消除人工拉回单点风险）；给 `diagnosis_daily` 加无年报新股空观察缓存，减少每日重复打 Tushare `fina_indicator`（[backlog.md §3.3](../../docs/plans/backlog.md#33-数据平台与非诊断品种gr-data--gr-db)） | 接入真实用户持仓数据后防丢库，同时稳住晨间日更耗时 |
 
