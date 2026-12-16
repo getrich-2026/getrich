@@ -81,10 +81,17 @@ def verify_token(token: str, secret: str) -> dict[str, Any]:
         raise ValueError("invalid token signature")
 
     # Decode payload
-    payload: dict[str, Any] = json.loads(_b64url_decode(body_b64))
+    try:
+        payload = json.loads(_b64url_decode(body_b64))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("invalid token payload") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("invalid token payload")
 
     # Check expiry
     exp = payload.get("exp", 0)
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        raise ValueError("invalid token expiry")
     if exp < time.time():
         raise ValueError("token expired")
 

@@ -23,6 +23,8 @@ from gr_api.services import backtest_job
 from gr_tools.config import Environment, SettingsError
 from pydantic import ValidationError
 
+from .fixture_auth import override_active_user
+
 
 _TZ = ZoneInfo("Asia/Shanghai")
 _SECURITY_HEADERS = (
@@ -185,6 +187,7 @@ def test_non_dev_backtest_requires_auth_and_caps_grid_combinations(
     """非 dev 环境匿名触发回测返回 401；超大网格参数扫描返回 422。"""
     settings = _prod_like_settings(tmp_path, env_name="staging", v1_only=False)
     app = create_app(settings)
+    override_active_user(app)
     app.dependency_overrides[get_db] = lambda: object()
     monkeypatch.setattr(
         backtest_job,
@@ -206,7 +209,9 @@ def test_non_dev_backtest_requires_auth_and_caps_grid_combinations(
     assert anon_resp.status_code == 401
     _assert_security_headers(anon_resp.headers)
 
-    token = create_token({"sub": "user-1"}, settings.web.jwt_secret, expires_in=300)
+    token = create_token(
+        {"sub": "11111111-1111-4111-8111-111111111111"}, settings.web.jwt_secret, expires_in=300
+    )
     auth_headers = {"Authorization": f"Bearer {token}"}
     authed_resp = client.post("/v1/backtest-jobs/backtest", json=base_payload, headers=auth_headers)
     assert authed_resp.status_code == 202

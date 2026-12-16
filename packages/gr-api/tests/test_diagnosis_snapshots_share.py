@@ -15,6 +15,8 @@ from gr_api.deps import get_db
 from gr_api.main import create_app
 from gr_tools.config import Environment
 
+from .fixture_auth import override_active_user
+
 
 OWNER = UUID(int=1)
 OTHER = UUID(int=2)
@@ -37,6 +39,7 @@ def api(tmp_path: Path):
         )
     )
     app = create_app(settings)
+    override_active_user(app)
     db = MagicMock()
     cur = db.cursor.return_value.__aenter__.return_value
 

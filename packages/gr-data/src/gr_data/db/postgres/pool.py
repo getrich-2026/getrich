@@ -66,6 +66,19 @@ class PgConnectionPool:
                 raise
             self._pool = pool
 
+    async def getconn(self, timeout: float | None = None) -> DictConnection:
+        """借出连接，超时单位为秒。调用方必须在 finally 中用 putconn 归还。"""
+        if self._pool is None:
+            raise RuntimeError("PgConnectionPool.init() has not been called")
+        return await self._pool.getconn(timeout=timeout)
+
+    async def putconn(self, conn: DictConnection) -> None:
+        """归还手动借出的连接，池已关闭时直接关闭连接。"""
+        if self._pool is None:
+            await conn.close()
+        else:
+            await self._pool.putconn(conn)
+
     @asynccontextmanager
     async def connection(self) -> AsyncGenerator[DictConnection, None]:
         """获取一个异步连接（用完自动归还）。"""

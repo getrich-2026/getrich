@@ -19,6 +19,8 @@ from gr_api.schemas.diagnosis_response import ExposureMetrics
 from gr_api.services import diagnosis as svc
 from gr_tools.config import Environment, SettingsError
 
+from .fixture_auth import override_active_user
+
 
 HEADERS = (
     "Content-Security-Policy",
@@ -33,6 +35,7 @@ SID = "11111111-1111-4111-8111-111111111111"
 def client(tmp_path: Path) -> TestClient:
     settings = load_api_settings(Environment(tmp_path, {"JWT_SECRET": "fixture-key"}))
     app = create_app(settings)
+    override_active_user(app)
 
     async def forbidden_db():
         raise AssertionError("anonymous requests must not acquire a database connection")

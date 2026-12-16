@@ -12,7 +12,7 @@ V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`dia
 
 | 待跟进项 | 完成条件与验收门禁 |
 | --- | --- |
-| **停用账号即时拦截与 JWT 有效期收紧（外测前安全加固）** | `gr_api/deps.py::require_user()` 当前仅做无状态 JWT 验签，账号置 `is_active = false` 后 `/v1/auth/login` 与 `/v1/auth/refresh` 立即返 `401`，但已签发未过期 `access_token`（默认 `JWT_EXPIRE_MINUTES=1440`）仍可访问至过期。开放外测前须按高风险安全/并发变更单独审批实施：以独立短连接在 `consistent_read()` 之前校验 `app.users.is_active`（严禁复用 `get_db` 连接破坏 `TransactionStatus.IDLE` 断言，并保持离线测试兼容）；同步在前端接入 `/v1/auth/refresh` 后将生产 `JWT_EXPIRE_MINUTES` 收紧至 30～60 分钟。 |
+| **接入续期后收紧 JWT 有效期** | 前端接通 `/v1/auth/refresh` 并验证令牌轮换、续期失败退出后，再将生产环境 `JWT_EXPIRE_MINUTES` 调整为 30～60 分钟。代码默认值仍为 `1440`。停用账号的实时校验按[发布指南](../guides/v2-release-cutover.md)验收。 |
 | **异机备份拉回与自动化同步** | 米筐授权已确认到期自动续期；云端 `/srv/getrich/state/backups/` 最新滚动 `.dump` 需持续定期拉回异机留存独立副本，后续开放真实用户前补齐自动异地同步（灾备还原严格按 [V2 发布切换指南 §5](../guides/v2-release-cutover.md#5-分级回退与-timescaledb-恢复规程) 补挂 `054` 内部表触发器并执行 `ANALYZE;`）。 |
 | **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前联调期为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP `:8080`；境内域名 ICP 备案完成后，按 `api.<domain>` 签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
 

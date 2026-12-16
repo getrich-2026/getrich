@@ -1424,3 +1424,110 @@ async def test_share_revocation_commits_across_connections(
         report = await client.get(f"{path}/report")
         assert report.status_code == 404
         assert report.json()["error"]["message"] == "share token revoked"
+
+
+async def test_active_user_single_slot(
+    diagnosis_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A06/A07/A11/A12：同一事件循环、真实注册凭证与默认认证依赖，共用隔离库单槽池。"""
+    from dataclasses import replace
+    from hashlib import sha256
+
+    import psycopg
+    from gr_api.config import load_api_settings
+    from gr_api.main import create_app
+    from gr_data.config import load_postgres
+    from gr_data.db import pg_pool
+    from gr_tools.config import Environment, load_environment
+    from psycopg.conninfo import conninfo_to_dict
+    from psycopg.pq import TransactionStatus
+
+    cfg = replace(
+        load_postgres(load_environment()),
+        database=conninfo_to_dict(diagnosis_dsn)["dbname"],
+        min_size=1,
+        max_size=1,
+    )
+    env = Environment(
+        tmp_path,
+        {
+            "GETRICH_DIAG_PUBLICATIONS_ENABLED": "true",
+            "GETRICH_V1_DIAGNOSIS_ONLY": "true",
+            "JWT_SECRET": uuid4().hex,
+        },
+    )
+    app = create_app(replace(load_api_settings(env), postgres=cfg))
+    execute = psycopg.AsyncCursor.execute
+    observations = []
+
+    async def observe(cursor, query, *args, **kwargs):
+        if query == "SELECT is_active FROM app.users WHERE id = %(user_id)s":
+            probe = await cursor.connection.execute(
+                "SELECT current_setting('transaction_read_only') AS ro, "
+                "current_setting('statement_timeout') AS timeout"
+            )
+            observations.append(await probe.fetchone())
+        return await execute(cursor, query, *args, **kwargs)
+
+    monkeypatch.setattr(psycopg.AsyncCursor, "execute", observe)
+    assert not pg_pool.is_ready
+    await pg_pool.init(cfg)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            registered = await client.post(
+                "/v1/auth/register",
+                json={
+                    "email": f"slot-{uuid4().hex}@example.invalid",
+                    "password": uuid4().hex,
+                    "name": "单槽认证测试",
+                },
+            )
+            assert registered.status_code == 200
+            data = registered.json()["data"]
+            uid = UUID(data["user"]["id"])
+            headers = {"Authorization": "Bearer " + data["access_token"]}
+            path = "/v1/diagnosis/instruments/search?q=600"
+            async with pg_pool.connection() as original:
+                await original.execute("SET statement_timeout = '17s'")
+
+            async def search(db, *args, **kwargs):
+                assert db is original
+                assert pub_mode.enabled.get()
+                return await real_search(db, *args, **kwargs)
+
+            real_search = svc.search_instruments
+            monkeypatch.setattr(svc, "search_instruments", search)
+            async with asyncio.timeout(10):
+                response = await client.get(path, headers=headers)
+            assert response.status_code == 200
+            assert observations == [{"ro": "on", "timeout": "3s"}]
+            async with pg_pool.connection() as conn:
+                assert conn is original
+                assert conn.info.transaction_status == TransactionStatus.IDLE
+                assert await (await conn.execute("SHOW statement_timeout")).fetchone() == {
+                    "statement_timeout": "17s"
+                }
+                await conn.execute("UPDATE app.users SET is_active = FALSE WHERE id = %s", (uid,))
+                # 离开连接上下文提交停用，再用同一 access token 发起新请求。
+            disabled = await client.get(path, headers=headers)
+            assert disabled.status_code == 401
+            assert disabled.json()["error"]["code"] == "unauthorized"
+            refreshed = await client.post(
+                "/v1/auth/refresh", json={"refresh_token": data["refresh_token"]}
+            )
+            assert refreshed.status_code == 401
+            assert refreshed.json()["code"] == 4010
+            assert refreshed.json()["data"] is None
+            async with pg_pool.connection() as conn:
+                tokens = await conn.execute(
+                    "SELECT token_hash FROM app.refresh_tokens WHERE user_id = %s", (uid,)
+                )
+
+                assert await tokens.fetchall() == [
+                    {"token_hash": sha256(data["refresh_token"].encode()).hexdigest()}
+                ]
+                await conn.execute("UPDATE app.users SET is_active = TRUE WHERE id = %s", (uid,))
+            assert (await client.get(path, headers=headers)).status_code == 200
+            assert len(observations) == 3
+    finally:
+        await pg_pool.close()

@@ -69,6 +69,9 @@ sequenceDiagram
 ### 认证与安全边界
 
 - **登录与续期**：调用 `POST /v1/auth/login` 获取 `access_token`（放入 `Authorization: Bearer <TOKEN>`）；续期调用 `POST /v1/auth/refresh` 提交 `{"refresh_token": "..."}`，成功后前端**同时替换**新 `access_token` 与轮换后的 `refresh_token`。
+- **账号状态**。每个携带 Bearer 的受保护请求在验签和校验用户 UUID 后，通过独立短连接查询一次 `app.users.is_active`，归还连接后再读取业务数据。空 Bearer、无效令牌、账号不存在或停用均返回 `401 unauthorized`。停用提交后，新进入认证的请求立即被拒绝，已通过认证的请求可完成。重新启用后，尚未过期的访问令牌仍可使用。
+- **SSE 开流前认证**。`GET /snapshots/{id}/stream` 在发送事件前完成校验。认证失败返回 JSON `401`，认证服务不可用返回 JSON `503`。已建立的流不会因停用强制断开，重连时重新校验。
+- **分享与撤销**。`GET /share/{token}/report` 只校验分享凭证，即使附带失效或停用账号的 JWT 也不查询用户状态。停用不会自动撤销已发出的分享链接。如需一并撤销，请在停用前由所有者调用受登录保护的 `DELETE /share/{token}`。
 - **生产约束**：正式环境保持 `GETRICH_ALLOW_MOCK_AUTH=false`；`APP_ENV=staging|prod` 必须配置非默认 `JWT_SECRET` 与非通配 `WEB_CORS_ORIGINS`（`prod` 拒绝 `localhost`/`127.0.0.1`/`::1`）。所有正常与错误响应均携带 4 项安全头（`CSP`、`X-Frame-Options`、`X-Content-Type-Options`、`Referrer-Policy`）。
 - **响应信封差异**：
   - 成功：`{"code": 0, "message": "success", "data": ..., "timestamp": ..., "request_id": "..."}`。
@@ -183,11 +186,12 @@ flowchart TD
 | 状态码 | 典型触发场景 | 客户端处理建议 |
 |---|---|---|
 | `202` | 预留异步处理中（含 `/stream` 读到 `pending`/`running`），带 `Retry-After: 1` | 仅遇到 `pending`/`running` 时按 `Retry-After` 轮询 `/result`；遇任意终态即停 |
-| `401` | 未登录、token 失效或账号已停用 | 刷新 token 或重新登录 |
+| `401` | 未登录、令牌无效或账号不可用 | 访问令牌过期时尝试续期，续期也返回 `401` 时停止重试并退出登录 |
 | `403` | 访问他人快照、重算或撤销他人分享 | 提示无权限 |
 | `404` | 快照或分享 token 不存在、分享已撤销（`share token revoked`） | 停止重试 |
 | `409` | 同幂等键异体；或重算所依赖的原发布版本已失效（`BASE_DATA_VERSION_UNAVAILABLE`） | 换新幂等键；或基于最新数据新建快照（旧快照仍可读） |
 | `422` | 权重非法、超 100 行 / 5 方案、ETF/北交所/退市等范围外资产、日期越界、请求未准入指标 | 按 `error.issues[].path` 定位到具体输入字段提示用户修正 |
+| `503` | 认证连接池或状态查询不可用，含私有历史快照读取。响应为 `data_unavailable`，`retryable=true`，消息为 `authentication service unavailable` | 保留登录状态，稍后重试 |
 | `503` | 最新发布失效、滞后超过 1 个已收盘交易日、日历不完整或发布读取关闭 | 提示数据暂不可用；历史快照读取不受此拦截 |
 
 ---

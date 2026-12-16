@@ -405,3 +405,27 @@ async def test_cancelled_init_closes_pool() -> None:
             await task
     fake.close.assert_awaited_once()
     assert not pool.is_ready
+
+
+@pytest.mark.parametrize("timeout", [None, 3.0])
+async def test_manual_checkout_and_return(timeout: float | None) -> None:
+    pool = PgConnectionPool()
+    fake = _make_fake_async_pool()
+    fake.getconn = AsyncMock()
+    fake.putconn = AsyncMock()
+    with patch("gr_data.db.postgres.pool.AsyncConnectionPool", return_value=fake):
+        await pool.init(cast(PostgresConfig, _FakePgSettings()))
+    conn = await pool.getconn(timeout)
+    assert conn is fake.getconn.return_value
+    fake.getconn.assert_awaited_once_with(timeout=timeout)
+    await pool.putconn(conn)
+    fake.putconn.assert_awaited_once_with(conn)
+    await pool.close()
+    await pool.putconn(conn)
+    fake.getconn.return_value.close.assert_awaited_once_with()
+
+
+async def test_manual_checkout_requires_init() -> None:
+    with pytest.raises(RuntimeError) as error:
+        await PgConnectionPool().getconn()
+    assert str(error.value) == "PgConnectionPool.init() has not been called"

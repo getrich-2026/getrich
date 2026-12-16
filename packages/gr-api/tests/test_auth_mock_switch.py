@@ -13,6 +13,8 @@ from gr_api.deps import get_current_user, require_user
 from gr_api.main import create_app
 from gr_tools.config import Environment, SettingsError
 
+from .fixture_auth import override_active_user
+
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,6 +35,7 @@ def _client(tmp_path: Path, **values: str) -> TestClient:
     """真实 create_app() 加两个探针路由；不启用 lifespan，不连接数据库。"""
     settings = load_api_settings(Environment(tmp_path, {"JWT_SECRET": _SECRET, **values}))
     app = create_app(settings)
+    override_active_user(app)
 
     @app.get("/probe/optional")
     async def optional(user_id: str | None = Depends(get_current_user)):

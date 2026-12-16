@@ -16,6 +16,8 @@ from gr_api.main import create_app
 from gr_api.services import diagnosis as svc
 from gr_tools.config import Environment
 
+from .fixture_auth import override_active_user
+
 
 HEADERS = (
     "Content-Security-Policy",
@@ -110,6 +112,7 @@ def _make_client(tmp_path: Path, *, v1_only: bool = True) -> TestClient:
         )
     )
     app = create_app(settings)
+    override_active_user(app)
 
     async def fake_db():
         yield object()

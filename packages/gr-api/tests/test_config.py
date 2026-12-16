@@ -9,6 +9,8 @@ import sys
 import pytest
 from gr_api.config import WorkerConfig
 
+from .fixture_auth import override_active_user
+
 
 def test_from_env_defaults(monkeypatch: object) -> None:
     """Defaults: backend=inproc, broker=localhost, flower=localhost:5555."""
@@ -161,12 +163,16 @@ def test_api_instances_keep_jwt_cors_and_admin_configuration_separate(tmp_path):
             replace(config, web=replace(config.web, jwt_secret=key, cors_origins=(origin,)))
         )
 
+        override_active_user(app)
+
         @app.get("/config-user")
         async def user(user_id: str = Depends(require_user)):
             return {"user": user_id}
 
         clients.append(TestClient(app))  # 不启用 lifespan，不连接数据库。
-    token = create_token({"sub": "user-1"}, "first-key", expires_in=60)
+    token = create_token(
+        {"sub": "11111111-1111-4111-8111-111111111111"}, "first-key", expires_in=60
+    )
     headers = {"Authorization": f"Bearer {token}", "Origin": "https://first.example"}
     first = clients[0].get("/config-user", headers=headers)
     second = clients[1].get("/config-user", headers=headers)

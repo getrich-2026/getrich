@@ -18,7 +18,7 @@
   - **2026-12-15 升级期问题闭环与跟进**：
     1. **DS06 全市场真实 A 股特殊记录兼容修复（`b5133f0`）**：修复 `normalize_rq_dividends()` 拦截 10 条无除权日非送转补偿款与 85 条破产重整/对价非季末转增的阻塞（保留覆盖期送转缺除权日 fail-closed 防御），经 61 项单测与双路独立只读审查后上线验通。
     2. **TimescaleDB L3 还原规程补齐**：实测确认 `CREATE EXTENSION timescaledb` 先于 `pg_restore` 创建的 3 张 `_timescaledb_internal` 统计表（`bgw_job_stat`、`bgw_job_stat_history`、`bgw_policy_chunk_stats`）在还原后缺少 `diag_chunk_truncate` 触发器导致 `publication_is_valid()` 为 `f`；已在 [V2 发布切换指南 §5](../../docs/guides/v2-release-cutover.md#5-分级回退与-timescaledb-恢复规程) 补齐 `post_restore` 后重跑 `054` 幂等挂载块、`ANALYZE;` 与有效性核验。
-    3. **无状态 JWT 停用账号延迟失效**：确认 `require_user()` 当前为无状态验签（停用账号后 `/auth/login`、`/auth/refresh` 立即 `401`，未过期 `access_token` 随 TTL 失效），已校准指南口径并登记至 [backlog.md](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich) 作为外测前高风险安全/并发专项补齐。
+    3. **停用账号即时拦截加固（E1 批次 `auth-active-user-check`，已完成收口）**：已在 `deps.py`、`auth.py` 与 `pool.py` 完成独立只读短连接实时校验 `app.users.is_active`（含 `_QUERY_TIMEOUT=4s` 查询超时与 `_CLEANUP_TIMEOUT=5s` 取消收尾上限保护、受控 `503` 映射、Bearer/`sub` 与 JWT `payload`/`exp` 严校验、`require_user` 真子依赖改造；接受 `psycopg` 原生取消失败 `WARNING` 日志不作全局压制）；`gr-api` 全量离线（1,512 passed）、`ruff` / `basedpyright`（0 errors）与宿主 PG 18.6 真库单槽池集成用例（`test_active_user_single_slot` 覆盖 A06/A07/A11/A12）全部通过；前端接入 `/v1/auth/refresh` 后于环境层收紧 `JWT_EXPIRE_MINUTES`（见 [backlog.md](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich)）。
   - **V2.0 能力基线（子批 1～4 + 12-10～12-15 增量收口）**：
     - `057`～`065`（66 迁移）：12 项模型指标（含 L4、16 维风格暴露、模型相关性）、DS06～DS08 全市场自动封存回放 `pa12-universe-v2` 与三只全收益基准对照/Beta、调仓对比、M11 盲点与画像、完整终态冻结、私有 `/report` `InstrumentFactsBlock`、分享脱敏与 `DELETE /share/{token}` 幂等撤销、`GET /snapshots` 分页列表、`GET /instruments/search` 模糊搜索、`gr_tools.notify` 飞书告警、诊断计算复用提速、ETF/期货/期权接入修复及 `065` 期权 Greeks 精度扩展（详见 [D-033](DECISIONS.md#d-033)）。
   - **下一步核心主线**：后端 V2.0 已就绪，当前主线转入主前端 `apps/web`「持仓诊断 V2 专版」收口上线（接入搜索/历史列表/ECharts 回放曲线/V2 图表与分享页、隐藏未开放模块、挂 ICP 页脚与免责声明）及备案后 HTTPS + `APP_ENV=prod` 切流。
@@ -26,6 +26,38 @@
 - **本机数据库与服务边界**：本机 Docker PG 18.6 保留 `getrich`（63 迁移，68 GB）与 `getrich_v1`（57 迁移，68 GB）；V2 子批 1～4 的所有真库集成与压测/演练均在随机命名一次性隔离库完成并即时清理，未改动本机 `getrich` / `getrich_v1` 与云端准生产库（[D-032](DECISIONS.md#d-032)）。
 - **C0 调研结论（C1/C2 暂缓）**：沪市 `2026-10-01`～`2026-11-25` 共 35 个开市日（Tushare `index_weight` 命中率 1/35 ≈ 2.86%）；米筐 `index_weights_ex('000300.XSHG')` 日度更新且反映调样，属“估算日权重”口径，原件留存仓外 `/Volumes/myssd/data/getrich-validation/c0-index-weights-20261126/`，待产品确认口径后另定。
 - **存储瘦身备忘：`factor.model_run_coverage`（2026-11-25 本机实查）**：该表约 **24 GB**（约 4,277 万行），日常 `v2` 日更仅增 ~3 MB/天；现阶段保留不改表，后续如需瘦身须走受控迁移（挂 054 保护触发器，严禁直接 `DELETE`/`TRUNCATE`）。
+
+---
+
+## 除前端外的开发任务优先级排序（2026-12-15 规划）
+
+结合团队任务表、[待决问题](../../docs/plans/backlog.md)及既定产品优先级（**持仓诊断主线 > 策略/选股展示 > 回测研究**），除前端外，眼下最重要的纯开发任务是「外测前安全加固（停用账号即时拦截）」+「外测埋点与观察基建（T10）」+「历史快照软删与轻量运维加固」；上线前置运维为 HTTPS 生产切流（T18）。
+
+### 1. 立即阻塞上线（P0，运维/部署与验收收尾）
+
+| 任务 | 核心动作 | 为什么排第一 |
+| --- | --- | --- |
+| **云端 V2.0 升级切流与封版（T21 后端）** | 已完成 57→66 迁移、首日 `diag-publication-v4` + `pa12-universe-v2` 发布、7 项接口验收、L3 还原验证并打标 `v2.0.0`；剩余尾项：抽查云端 85 条非季末转增在回放中的上市日/有效比例 | 前端 V2 专版与外测的直接底座 |
+| **HTTPS 与生产模式切流（T18 工程）** | ICP 下号后配 Nginx 静态站 + `api.<domain>` 自动续期证书、收紧 `WEB_CORS_ORIGINS`、切 `APP_ENV=prod`（关测试端口与公网 `/docs`）、准备公安备案材料 | 决定能否对外开放真实用户与完成 30 日公安备案 |
+
+### 2. 外测上线前最值得做的纯开发任务（P1，紧跟前端）
+
+| 优先级 | 任务 | 具体要写什么 | 价值与风险 |
+| --- | --- | --- | --- |
+| **0（当前 E1）** | **停用账号即时拦截（`require_user` 实时活跃态校验）** | 已完成收口：`deps.py`/`auth.py`/`pool.py` 独立只读短连接查 `app.users.is_active`、查询超时与取消收尾保护、JWT `payload`/`exp` 严校验，离线全量（`gr-api` 1,512 passed）与宿主 PG 真库单槽池集成验收全通；前端接 `/v1/auth/refresh` 后再收紧 `JWT_EXPIRE_MINUTES` | 消除停用/封禁账号后最长 24 小时旧 token 逃逸窗口 |
+| **1** | **外测埋点与队列统计基建（T10）** | 冻结极简事件表与查询口径：首次提交成功/放弃原因、重算/分享/撤销频次、14/28 日复访队列，以及团队/测试账号隔离标记 | 最容易漏掉但最关键：外测一开（T8），没埋点和干净分母就无法判断用户是否真的复用、在哪一步流失 |
+| **2** | **持仓诊断快照软删（`DELETE /v1/diagnosis/snapshots/{id}`）** | 补齐软删接口与列表过滤（[backlog.md §2](../../docs/plans/backlog.md#2-持仓诊断-v2-后续与二期待决项)） | 现在能建、能看、能撤分享，但删不掉误建的历史记录；改动很小，外测用户第一天就会碰到 |
+| **3** | **异地自动备份 + 新股年报空观察缓存** | 补轻量脚本将云端 `03:30` `.dump` 自动同步到异机/对象存储（消除人工拉回单点风险）；给 `diagnosis_daily` 加无年报新股空观察缓存，减少每日重复打 Tushare `fina_indicator`（[backlog.md §3.3](../../docs/plans/backlog.md#33-数据平台与非诊断品种gr-data--gr-db)） | 接入真实用户持仓数据后防丢库，同时稳住晨间日更耗时 |
+
+### 3. 外测跑稳后的下一阶段研发（P2，按业务扩张顺序）
+
+| 顺序 | 模块与任务 | 关键缺口 | 启动前提 |
+| --- | --- | --- | --- |
+| **1** | **策略 / 选股模块后端收口（T14）** | 补 `admin_import.py` 缺失的 `import_jobs` / `import_job_errors` DDL；拆分 `POST /v1/signals/{code}/execute` 个人跟单与公共 `strategy_trades` 权限边界并统一枚举；`gr-picks` 接 `meta.symbol_map` 回填历史代码别名（[backlog.md §3.2](../../docs/plans/backlog.md#32-策略信号与选股模块gr-api--gr-picks)） | 准备重新对外开放策略/选股入口前必做 |
+| **2** | **回测引擎真库适配与撮合修复（T15）** | `PgBarLoader` 补齐 `trading_status`/公司行为/`oi`；修复 `api.py` 先撮合后处理公司行为、`_load_corp_actions()` 吞异常、`execution.py` 允许涨停价买入；补齐 Black-Litterman 量纲回归（[backlog.md §3.1](../../docs/plans/backlog.md#31-回测引擎与作业接口gr-backtest--gr-api)） | 作为内部研究底座或对外提供回测前必做 |
+| **3** | **诊断二期深度能力（T19 / C1-C2 / T12）** | 米筐 P6 `calibrated=true`、基准行业主动偏离（日权重口径）、调仓意图核对（`intent_effect_gap`）、用户记忆与大模型解读 | 前三项受外部商务/产品口径阻塞，等外测反馈明确后再排 |
+
+> **非开发但卡外测的提醒**：**T5（Tushare/RiceQuant 商业使用条款书面核实 + 隐私与删除边界）** 不涉及写代码，但在正式招募外部种子用户（T7/T8）前必须同步推进并留痕。
 
 ---
 

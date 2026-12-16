@@ -90,7 +90,8 @@ WHERE status IS NULL AND result_payload IS NULL;
 | **存量 V1 详情与分享** | 抽样读 V1 `/result`、`/report` 与旧 `GET /share/{token}/report` | 全部 `200`；公开分享带 `Cache-Control: no-store` |
 | **V2 提交与冻结读取** | `POST /snapshots`（同键重放）→ `GET /result` / `GET /report` | 提交 `201`/重放 `200`；`spec_version="v2-full-20261201"`、含 `blindspots`/`profile`；`kind="instrument"` 返回 `holdings` + `instrument_facts` |
 | **V2 分享脱敏与撤销** | `POST /share` → 匿名读 `/share/{token}/report` → 跨用户/本人 `DELETE /share/{token}` → 再读公开报告 | 公开报告 `200`（`no-store`，不含代码/名称/`instrument_id`/`instrument_facts`/方案标签）；跨用户删 `403`、本人删 `200`（重复幂等返首次 `revoked_at`）；撤销后公开读返 `404`（`share token revoked`） |
-| **验收清理** | 停用受控测试账号（`is_active = false`）后尝试 `/v1/auth/login` 与 `/v1/auth/refresh` | 立即返回 `401`（注：当前 `require_user()` 为无状态 JWT 验签，已签发未过期 `access_token` 随 TTL 自然失效；实时 `is_active` 拦截列为外测前安全加固项，见 [待决问题](../plans/backlog.md#1-线上运行期持续关注项srvgetrich)） |
+| 验收清理 | 先用临时账号的访问令牌确认 `GET /v1/diagnosis/snapshots` 成功，再提交 `app.users.is_active = false`。用同一令牌重新请求，并分别验证 `/v1/auth/login` 与 `/v1/auth/refresh` | 包含实时校验的构建应立即全部返回 `401`，续期不签发新令牌。旧封版构建的访问令牌可能持续有效至到期 |
+| 认证故障识别 | 若认证返回 `503`，检查连接池与状态查询 | 诊断接口返回 `data_unavailable` 且 `retryable=true`，普通接口返回 `5030`。恢复后重新验收，见[认证与安全边界](diagnosis-api.md#认证与安全边界) |
 
 ### 本机隔离演练实测参考（2026-12-03，macOS / PostgreSQL 18.6 + TimescaleDB 2.30.1）
 

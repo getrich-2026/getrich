@@ -267,7 +267,8 @@ flowchart LR
 | 诊断提交与幂等 | 提交三股样本 `POST /v1/diagnosis/snapshots`（原键重放一次） | 首次 `201`、重放 `200`、`calibrated: false` |
 | 鉴权与请求 ID | 未登录访问私有接口；跨用户访问他人快照 | 未登录 `401` 且 `request_id == X-Request-Id`；跨用户 `403` |
 | 路由收敛与边界 | 访问 `/v1/backtest-jobs/backtest`；外网访问 `/metrics` | 回测路由 `404`；外网 `/metrics` 返回 `403` |
-| 账号清理 | 停用临时验收账号（`is_active = false`）后尝试 `/v1/auth/login` 与 `/v1/auth/refresh` | 立即返回 `401`（当前 `require_user()` 为无状态 JWT 验签，已签发未过期 `access_token` 随 TTL 失效；实时校验见 [待决问题](../plans/backlog.md#1-线上运行期持续关注项srvgetrich)） |
+| 账号清理 | 先用临时账号的访问令牌确认 `GET /v1/diagnosis/options` 成功，再提交 `app.users.is_active = false`。用同一令牌重新请求，并分别验证 `/v1/auth/login` 与 `/v1/auth/refresh` | 包含实时校验的构建应立即全部返回 `401`，续期不签发新令牌。旧封版构建的访问令牌可能持续有效至到期 |
+| 认证故障识别 | 若认证返回 `503`，检查连接池与状态查询 | 诊断接口返回 `data_unavailable` 且 `retryable=true`，普通接口返回 `5030`。恢复后重新验收，见[认证与安全边界](diagnosis-api.md#认证与安全边界) |
 
 ### 6.3 异常回退策略
 
