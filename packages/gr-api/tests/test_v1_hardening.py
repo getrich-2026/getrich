@@ -147,6 +147,7 @@ def test_v1_diagnosis_only_locks_down_routes_and_skips_listener(
     assert "/v1/user/orders" in route_paths
     assert "/v1/diagnosis/options" in route_paths
     assert "/v1/diagnosis/snapshots" in route_paths
+    assert "/v1/diagnosis/snapshots/{snapshot_id}" in route_paths
     assert "/v1/telemetry/events" in route_paths
     assert "/health" in route_paths
     assert "/metrics" in route_paths
@@ -172,6 +173,10 @@ def test_v1_diagnosis_only_locks_down_routes_and_skips_listener(
         diag_resp = client.post("/v1/diagnosis/snapshots", json={"plans": []})
         assert diag_resp.status_code == 401
         _assert_security_headers(diag_resp.headers)
+
+        del_resp = client.delete("/v1/diagnosis/snapshots/00000000-0000-4000-8000-000000000001")
+        assert del_resp.status_code == 401
+        _assert_security_headers(del_resp.headers)
 
         telemetry_resp = client.post(
             "/v1/telemetry/events",

@@ -57,6 +57,7 @@ def test_auth_before_business_db(tmp_path: Path, only: bool) -> None:
     checked = _check_order(create_app(load_api_settings(env)))
     assert {
         "/v1/diagnosis/snapshots",
+        "/v1/diagnosis/snapshots/{snapshot_id}",
         "/v1/diagnosis/share/{token}",
         "/v1/telemetry/events",
         "/v1/user/orders",

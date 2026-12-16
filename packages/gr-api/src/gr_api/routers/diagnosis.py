@@ -44,6 +44,7 @@ from gr_api.schemas.diagnosis_response import (
     SharedReportResponse,
     ShareTokenRevoked,
     SnapshotAccepted,
+    SnapshotDeleted,
     SnapshotListResponse,
     SnapshotMeta,
     SnapshotProgress,
@@ -196,9 +197,25 @@ async def list_snapshots(
     db: DictConnection = Depends(get_db),
     rid: str = Depends(request_id),
 ) -> dict[str, Any]:
-    """分页列出当前用户的快照元数据。"""
+    """分页列出当前用户未删除的快照元数据。"""
     response.headers["Cache-Control"] = "private, no-store"
     return success(await diag_svc.list_snapshots(db, user_id=user_id, page=page), rid)
+
+
+@router.delete("/snapshots/{snapshot_id}", response_model=ApiResponse[SnapshotDeleted])
+async def delete_snapshot(
+    snapshot_id: UUID,
+    response: Response,
+    user_id: str = Depends(require_user),
+    db: DictConnection = Depends(get_db, scope="function"),
+    rid: str = Depends(request_id),
+) -> dict[str, Any]:
+    """软删除当前用户拥有的历史快照，并在同事务内撤销全部关联有效分享。
+
+    本人重复删除幂等返回首次 ``deleted_at``；联动撤销不计入用户主动撤销埋点。
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    return success(await diag_svc.delete_snapshot(db, snapshot_id, user_id=user_id), rid)
 
 
 @router.post(

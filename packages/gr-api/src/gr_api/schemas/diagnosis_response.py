@@ -745,6 +745,11 @@ class ShareTokenRevoked(ApiModel):
     revoked_at: AwareDatetime
 
 
+class SnapshotDeleted(ApiModel):
+    snapshot_id: UUID
+    deleted_at: AwareDatetime
+
+
 class DataQualityResponse(SnapshotMeta):
     run_status: TerminalStatus
     data_quality: DataQualityReport

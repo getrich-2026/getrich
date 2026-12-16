@@ -15,10 +15,11 @@ from copy import deepcopy
 from dataclasses import dataclass, fields, replace
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+import psycopg
 from gr_api.diagnosis_calc.exposure import (
     CalcHolding,
     IndustryAssignment,
@@ -2153,7 +2154,8 @@ async def _with_idempotency(
             async with db.cursor() as cur:
                 await cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
                 await cur.execute(
-                    "SELECT snapshot_id, requested_payload FROM diag.portfolio_snapshot "
+                    "SELECT snapshot_id, requested_payload, deleted_at "
+                    "FROM diag.portfolio_snapshot "
                     "WHERE request_hash = %s AND user_id IS NOT DISTINCT FROM %s",
                     (key_hash, user_id),
                 )
@@ -2161,6 +2163,8 @@ async def _with_idempotency(
             if existing:
                 if existing["requested_payload"] != requested_payload:
                     raise Conflict("idempotency key was already used with a different request")
+                if existing.get("deleted_at") is not None:
+                    raise NotFound(f"snapshot was deleted: {existing['snapshot_id']}")
                 result = await get_result(db, existing["snapshot_id"], user_id=user_id)
                 return presentation.accepted(result), 200
         snapshot_id = await create(key_hash)
@@ -2396,7 +2400,8 @@ async def recompute_snapshot(
     }
 
     async def create(key_hash: str) -> UUID:
-        base = await _load_snapshot(db, base_snapshot_id, user_id=user_id)
+        # 持共享行锁校验未删源快照，与 delete_snapshot 的 FOR UPDATE 严格互斥。
+        base = await _load_snapshot(db, base_snapshot_id, user_id=user_id, lock="share")
         if not await _base_data_version_available(db, base):
             raise BaseDataVersionUnavailableError(
                 "the original data version cannot be reproduced; recompute is refused"
@@ -2519,20 +2524,39 @@ async def recompute_snapshot(
 
 
 async def _load_snapshot(
-    db: DictConnection, snapshot_id: UUID, *, user_id: str | None
+    db: DictConnection,
+    snapshot_id: UUID,
+    *,
+    user_id: str | None,
+    lock: Literal["share"] | None = None,
 ) -> dict[str, Any]:
-    """取 snapshot 及其固定数据版本并做归属校验（§7.7）。"""
-    async with db.cursor() as cur:
-        await cur.execute(
-            """
-            SELECT s.*, dv.snapshot_at AS data_snapshot_at
-            FROM diag.portfolio_snapshot s
-            JOIN diag.data_version dv ON dv.data_version_id = s.data_fingerprint
-            WHERE s.snapshot_id = %s
-            """,
-            (snapshot_id,),
-        )
-        row = await cur.fetchone()
+    """取未删除的 snapshot 及其固定数据版本并做归属校验（§7.7）。
+
+    ``lock="share"`` 时在 ``diag.portfolio_snapshot`` 上加 ``FOR SHARE OF s``，
+    与 ``delete_snapshot`` 的 ``FOR UPDATE`` 互斥；在 ``REPEATABLE READ`` 隔离级别下
+    若并发软删抢先提交，捕获 ``SerializationFailure`` 并统一转为 ``NotFound``。
+    """
+    lock_clause = " FOR SHARE OF s" if lock == "share" else ""
+    try:
+        async with db.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT s.*, dv.snapshot_at AS data_snapshot_at
+                FROM diag.portfolio_snapshot s
+                JOIN diag.data_version dv ON dv.data_version_id = s.data_fingerprint
+                WHERE s.snapshot_id = %s
+                  AND s.deleted_at IS NULL{lock_clause}
+                """,
+                (snapshot_id,),
+            )
+            row = await cur.fetchone()
+    except psycopg.errors.SerializationFailure as exc:
+        # 不变式：已提交的 diag.portfolio_snapshot 行目前只会被 delete_snapshot 更新
+        # deleted_at（无其他可变列更新）；若未来引入其他可变列，须改为重查最新 deleted_at
+        # 后再区分 404 与并发冲突。
+        if lock == "share":
+            raise NotFound(f"snapshot not found: {snapshot_id}") from exc
+        raise
     if row is None:
         raise NotFound(f"snapshot not found: {snapshot_id}")
     owner = row["user_id"]
@@ -2605,11 +2629,12 @@ async def _publication_state(
 
 
 async def list_snapshots(db: DictConnection, *, user_id: str, page: PageParams) -> dict[str, Any]:
-    """分页读取用户快照元数据与当页方案摘要。"""
+    """分页读取当前用户未删除快照元数据与当页方案摘要。"""
     async with db.transaction(), db.cursor() as cur:
         await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         await cur.execute(
-            "SELECT count(*) AS total FROM diag.portfolio_snapshot s WHERE s.user_id = %s",
+            "SELECT count(*) AS total FROM diag.portfolio_snapshot s "
+            "WHERE s.user_id = %s AND s.deleted_at IS NULL",
             (user_id,),
         )
         count = await cur.fetchone()
@@ -2626,6 +2651,7 @@ async def list_snapshots(db: DictConnection, *, user_id: str, page: PageParams) 
                    s.data_fingerprint, s.base_snapshot_id, s.status
             FROM diag.portfolio_snapshot s
             WHERE s.user_id = %s
+              AND s.deleted_at IS NULL
             ORDER BY s.created_at DESC, s.snapshot_id DESC
             LIMIT %s OFFSET %s
             """,
@@ -2840,6 +2866,59 @@ async def get_report(
 # ===========================================================================
 
 
+async def delete_snapshot(db: DictConnection, snapshot_id: UUID, *, user_id: str) -> dict[str, str]:
+    """软删除当前用户拥有的历史快照，并在同事务内撤销全部关联有效分享。
+
+    锁序固定为 ``diag.portfolio_snapshot (FOR UPDATE)`` -> ``diag.share_token``，
+    与 ``create_share_token`` / ``recompute_snapshot`` 的 ``FOR SHARE OF s`` 互斥且无环。
+    本人重复删除沿用首次 ``deleted_at`` 幂等返回；联动撤销不计入用户主动撤销埋点。
+    """
+    async with db.transaction(), db.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT snapshot_id, user_id, deleted_at
+            FROM diag.portfolio_snapshot
+            WHERE snapshot_id = %s
+            FOR UPDATE
+            """,
+            (snapshot_id,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise NotFound(f"snapshot not found: {snapshot_id}")
+        owner = row["user_id"]
+        if owner is None or str(owner) != user_id:
+            raise Forbidden("no permission to delete this snapshot")
+        deleted_at = row["deleted_at"]
+        if deleted_at is None:
+            await cur.execute(
+                """
+                UPDATE diag.portfolio_snapshot
+                SET deleted_at = now()
+                WHERE snapshot_id = %s
+                RETURNING snapshot_id, deleted_at
+                """,
+                (snapshot_id,),
+            )
+            updated = await cur.fetchone()
+            if updated is None:
+                raise RuntimeError("snapshot soft delete returned no row")
+            deleted_at = updated["deleted_at"]
+            await cur.execute(
+                """
+                UPDATE diag.share_token
+                SET revoked_at = now()
+                WHERE snapshot_id = %s
+                  AND revoked_at IS NULL
+                """,
+                (snapshot_id,),
+            )
+        return {
+            "snapshot_id": str(row["snapshot_id"]),
+            "deleted_at": deleted_at.isoformat(),
+        }
+
+
 async def create_share_token(
     db: DictConnection,
     snapshot_id: UUID,
@@ -2847,22 +2926,27 @@ async def create_share_token(
     user_id: str | None,
     ttl_days: int = 30,
 ) -> dict[str, str]:
-    """``POST /snapshots/{id}/share``：建一个只能访问 /report 的分享凭证。"""
-    await _load_snapshot(db, snapshot_id, user_id=user_id)
-    token = uuid4().hex + uuid4().hex[:16]  # 48 hex chars
-    async with db.cursor() as cur:
-        await cur.execute(
-            """
-            INSERT INTO diag.share_token (token, snapshot_id, created_by, expires_at)
-            VALUES (%s, %s, %s, now() + make_interval(days => %s))
-            RETURNING token, expires_at
-            """,
-            (token, snapshot_id, user_id, ttl_days),
-        )
-        row = await cur.fetchone()
-    if row is None:
-        raise RuntimeError("share token insert returned no row")
-    return {"token": row["token"], "expires_at": row["expires_at"].isoformat()}
+    """``POST /snapshots/{id}/share``：建一个只能访问 /report 的分享凭证。
+
+    在事务内先对 ``diag.portfolio_snapshot`` 加 ``FOR SHARE OF s`` 行锁，
+    保证与 ``delete_snapshot`` 严格串行：先删则此处返 404，先建则删除事务一并撤销。
+    """
+    async with db.transaction():
+        await _load_snapshot(db, snapshot_id, user_id=user_id, lock="share")
+        token = uuid4().hex + uuid4().hex[:16]  # 48 hex chars
+        async with db.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO diag.share_token (token, snapshot_id, created_by, expires_at)
+                VALUES (%s, %s, %s, now() + make_interval(days => %s))
+                RETURNING token, expires_at
+                """,
+                (token, snapshot_id, user_id, ttl_days),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise RuntimeError("share token insert returned no row")
+        return {"token": row["token"], "expires_at": row["expires_at"].isoformat()}
 
 
 _last_revoked_share_meta: ContextVar[tuple[UUID | None, bool] | None] = ContextVar(
@@ -2943,14 +3027,18 @@ async def get_shared_report(db: DictConnection, token: str) -> dict[str, Any]:
         raise NotFound("share token expired")
 
     snapshot_id = row["snapshot_id"]
-    # 分享链接绕过归属校验是刻意的：token 本身就是授权凭证，因此只能换 /report。
+    # 分享链接绕过归属校验是刻意的：token 本身就是授权凭证，因此只能换 /report；
+    # 同时校验快照未软删除，形成与删除联动撤销的双重防线。
     async with db.cursor() as cur:
         await cur.execute(
-            "SELECT user_id FROM diag.portfolio_snapshot WHERE snapshot_id = %s",
+            "SELECT user_id FROM diag.portfolio_snapshot "
+            "WHERE snapshot_id = %s AND deleted_at IS NULL",
             (snapshot_id,),
         )
         owner = await cur.fetchone()
-    owner_id = owner["user_id"] if owner else None
+    if owner is None:
+        raise NotFound("snapshot not found")
+    owner_id = owner["user_id"]
     return await get_report(db, snapshot_id, user_id=str(owner_id) if owner_id else None)
 
 
@@ -3054,6 +3142,7 @@ __all__ = [
     "BaseDataVersionUnavailableError",
     "create_share_token",
     "create_snapshot",
+    "delete_snapshot",
     "get_active_spec_version",
     "get_data_quality",
     "get_data_version",

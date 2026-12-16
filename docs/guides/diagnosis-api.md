@@ -1,7 +1,7 @@
 # 持仓诊断 API 调用指南
 
 > - **读者**：后端接口调用方、前端接入者与维护者
-> - **状态**：现行（2026-12-09 核对源码与契约）
+> - **状态**：现行（2026-12-16 核对源码与契约）
 > - **真源**：字段类型、可空性与枚举以 `/openapi.json`、[请求模型](../../packages/gr-api/src/gr_api/schemas/diagnosis.py) 和 [响应模型](../../packages/gr-api/src/gr_api/schemas/diagnosis_response.py) 为准
 
 ### 当前版本状态
@@ -9,7 +9,7 @@
 | 环境 / 分支 | 迁移基线 | 发布契约与口径 | 模型准入与核心能力 | 运维入口 |
 |---|---|---|---|---|
 | **V1 线上准生产**（`v1.0.0`） | 57 条（`000`～`056`） | `diag-publication-v3`；`v1-model-20261031` | 7 项模型指标（基础 3 项 + RC/MRC/L3）+ SW2021 行业 + 年度 ROE；`calibrated=false`；前端独立冻结 | [V1 发布切换指南](v1-release-cutover.md) |
-| **V2 `dev` 分支**（待云端切流） | 65 条（`000`～`064`） | `diag-publication-v4` + `pa12-universe-v2`；`v2-full-20261201`；`PAYLOAD_SCHEMA_VERSION="7.6"` | 12 项模型指标（新增 L4、16 维风格暴露、模型相关性）+ 调仓对比 + 全市场回放/同期基准对比/Beta + 盲点/画像 + 快照列表/分享撤销 | [V2 发布切换指南](v2-release-cutover.md) |
+| **V2 `dev` 分支** | 68 条（`000`～`067`） | `diag-publication-v4` + `pa12-universe-v2`；`v2-full-20261201`；`PAYLOAD_SCHEMA_VERSION="7.6"` | 12 项模型指标（新增 L4、16 维风格暴露、模型相关性）+ 调仓对比 + 全市场回放/同期基准对比/Beta + 盲点/画像 + 快照列表/软删除/分享撤销 + T10 埋点上报 | [V2 发布切换指南](v2-release-cutover.md) |
 
 ---
 
@@ -41,6 +41,7 @@ sequenceDiagram
         Client->>Diag: POST /snapshots/{id}/recompute (原持仓调参数重算)
         Client->>Diag: POST /snapshots/{id}/share (生成公开脱敏分享)
         Client->>Diag: DELETE /share/{token} (撤销分享)
+        Client->>Diag: DELETE /snapshots/{id} (软删历史快照并联动撤销分享)
     end
 ```
 
@@ -53,7 +54,8 @@ sequenceDiagram
 | `GET /spec-versions` / `/spec-versions/current` | JWT | 查询口径版本列表或当前生效口径及阈值参数 |
 | `POST /snapshots` | JWT | 同步提交 1～5 个方案（每方案最多 100 原始行），新建返 `201`，同键同体返 `200` |
 | `POST /snapshots/{id}/recompute` | JWT（归属） | 保持原持仓不变，仅修改 `options` 创建新快照；原版本失效返 `409` |
-| `GET /snapshots` | JWT | 分页列出当前用户历史快照元数据（`page`、`page_size` 默认 20/上限 100，`limit` 优先） |
+| `GET /snapshots` | JWT | 分页列出当前用户未删除的历史快照元数据（`page`、`page_size` 默认 20/上限 100，`limit` 优先） |
+| `DELETE /snapshots/{id}` | JWT（归属） | 软删除历史快照并在同事务内撤销全部关联有效分享（幂等返回首次 `deleted_at`，响应仅含 `snapshot_id` 与 `deleted_at`） |
 | `GET /snapshots/{id}/result` | JWT（归属） | 读取全量结构化计算结果（终态 `200`，未来异步处理中预留 `202`） |
 | `GET /snapshots/{id}/report` | JWT（归属） | 读取渲染报告；支持 `user_level=retail\|pro` 与 `detail=holdings`（挂载仓位/风险贡献对照） |
 | `GET /snapshots/{id}/data-quality` | JWT（归属） | 单独读取缺失、降级明细与强制披露 |
@@ -71,7 +73,11 @@ sequenceDiagram
 - **登录与续期**：调用 `POST /v1/auth/login` 获取 `access_token`（放入 `Authorization: Bearer <TOKEN>`）；续期调用 `POST /v1/auth/refresh` 提交 `{"refresh_token": "..."}`，成功后前端**同时替换**新 `access_token` 与轮换后的 `refresh_token`。
 - **账号状态**。每个携带 Bearer 的受保护请求在验签和校验用户 UUID 后，通过独立短连接查询一次 `app.users.is_active`，归还连接后再读取业务数据。空 Bearer、无效令牌、账号不存在或停用均返回 `401 unauthorized`。停用提交后，新进入认证的请求立即被拒绝，已通过认证的请求可完成。重新启用后，尚未过期的访问令牌仍可使用。
 - **SSE 开流前认证**。`GET /snapshots/{id}/stream` 在发送事件前完成校验。认证失败返回 JSON `401`，认证服务不可用返回 JSON `503`。已建立的流不会因停用强制断开，重连时重新校验。
-- **分享与撤销**。`GET /share/{token}/report` 只校验分享凭证，即使附带失效或停用账号的 JWT 也不查询用户状态。停用不会自动撤销已发出的分享链接。如需一并撤销，请在停用前由所有者调用受登录保护的 `DELETE /share/{token}`。
+- **分享与撤销**。`GET /share/{token}/report` 只校验分享凭证并要求目标快照未被软删除，即使附带失效或停用账号的 JWT 也不查询用户状态。停用不会自动撤销已发出的分享链接。如需一并撤销，请在停用前由所有者调用受登录保护的 `DELETE /share/{token}` 或 `DELETE /snapshots/{id}`。
+- **历史快照软删除与隐私边界（`DELETE /snapshots/{id}`）**：
+  - **并发与幂等**：删除在事务内持快照排他行锁（`FOR UPDATE`），与 `POST /snapshots/{id}/share`、`POST /snapshots/{id}/recompute` 的共享行锁（`FOR SHARE`）严格互斥。先删则并发创建分享/重算返回 `404`；先建分享则删除事务将其一并撤销；先重算生成的派生快照独立保留。本人重复调用 `DELETE` 幂等返回 `200` 与首次 `deleted_at`。
+  - **旧幂等键不复活**：重用已删快照的 `Idempotency-Key` 提交时，同键异体仍返 `409`，同键同体返 `404`（不复活已删记录）；使用新幂等键或不传幂等键再次提交同持仓正常新建快照。
+  - **留存与隐私清除边界**：本接口仅作**历史诊断记录软删除**（写 `deleted_at` 并隐藏列表/详情及撤销分享），**不等同于用户隐私数据彻底清除**。底层 `diag.portfolio_snapshot`、`diag.diagnosis_run`（无用户维度的跨用户计算缓存）与 `app.product_events`（T10 统计审计真源，且联动撤销分享不计为用户主动撤销）均予保留。回收站、恢复、批量删除及合规级隐私彻底物理清理留待后续专项设计。
 - **生产约束**：正式环境保持 `GETRICH_ALLOW_MOCK_AUTH=false`；`APP_ENV=staging|prod` 必须配置非默认 `JWT_SECRET` 与非通配 `WEB_CORS_ORIGINS`（`prod` 拒绝 `localhost`/`127.0.0.1`/`::1`）。所有正常与错误响应均携带 4 项安全头（`CSP`、`X-Frame-Options`、`X-Content-Type-Options`、`Referrer-Policy`）。
 - **响应信封差异**：
   - 成功：`{"code": 0, "message": "success", "data": ..., "timestamp": ..., "request_id": "..."}`。

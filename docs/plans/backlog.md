@@ -29,7 +29,7 @@ V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`dia
 | **米筐 P6 全区间校准（`calibrated=true`）待供应商约定** | 11,633 个模型日五表扫描已完成只读终验，但前日暴露 + 超额收益代理在历史个股日仍有未解残差（见历史归档 P6 记录）。须取得米筐关于暴露时点、复权与无风险利率的书面约定后再评定 `calibrated=true` 范围；在此之前全部保持 `calibrated=false`（`degraded / not_calibrated`）。 |
 | **主前端 `apps/web` 解冻与 V2 契约对齐** | `apps/web` 在 V1/V2.0 后端封版期间保持独立演进；合入发布前须补齐 `PortfolioDiagnosisPage.tsx` 对 `v4` 12 项风险指标、调仓对比、`InstrumentFactsBlock`、M11 画像/盲点、`GET /snapshots` 与 `DELETE /share/{token}` 的完整展示与交互，移除过时的“匿名模式”提示。 |
 | **基准行业主动偏离（批次 C1/C2）** | C0 补测确认 Tushare `index_weight` 仅月频（命中率 2.86%），米筐 `index_weights_ex` 属日度估算权重口径；待产品确认日权重口径与授权后再立项 C1/C2。 |
-| **快照软删、调仓意图核对与权重建议（二期）** | `DELETE /v1/diagnosis/snapshots/{id}` 软删、`intent_effect_gap` 调仓意图核对、用户记忆与行为画像、按风险偏好建议权重、可靠退市终值来源及历史任意交易日 PIT 诊断归入后续迭代。 |
+| **调仓意图核对、权重建议与数据物理清理（二期）** | `DELETE /v1/diagnosis/snapshots/{id}` 历史快照软删除已完成（`067`）；该能力仅做历史记录软删与分享联动失效，**不等同于隐私数据彻底清除**（保留 `portfolio_snapshot` 行、`diagnosis_run` 缓存与 `app.product_events` 审计）。后续合规级用户隐私物理删除/匿名化清理、回收站/恢复/批量删除，以及 `intent_effect_gap` 调仓意图核对、用户记忆与行为画像、按风险偏好建议权重、可靠退市终值来源及历史任意交易日 PIT 诊断归入后续迭代。 |
 | **数据库维护边界** | TimescaleDB 受保护表的 `DROP` / `drop_chunks` / retention 策略、诊断只读专用 DB 角色与通用全量代际发布留待后续阶段单独设计审阅。 |
 
 ---
