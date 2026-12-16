@@ -1,86 +1,94 @@
-import { isAxiosError } from 'axios'
+/* 持仓诊断 API。
+ *
+ * 请求与响应直接使用 Apifox 2.0.0 契约：
+ *   POST /diagnosis/snapshots              plans[].holdings + intent
+ *   GET  /diagnosis/snapshots/{id}/result  pending/running 时轮询至终端状态
+ *   GET  /diagnosis/instruments/search     线上已部署的标的搜索
+ *
+ * baseURL 已包含部署前缀 /v1。Apifox 展示的 /api/v1 是文档路径，线上并不使用该前缀。
+ * 仅网络错误或 5xx 降级浏览器 mock；401/403/409/422 等业务错误必须如实展示。
+ */
+
+import axios from 'axios'
 import { http } from './client'
 import type {
-  DataQualityResponse,
-  DiagnosisErrorResponse,
   DiagnosisResult,
-  ErrorInfo,
-  PublishedOptionsResponse,
-  RecomputeRequest,
-  ReportDetail,
-  ReportResponse,
   SnapshotAccepted,
   SnapshotProgress,
   SnapshotRequest,
-  SpecVersionInfo,
-  SpecVersionList,
-  UserLevel,
+  SymbolSuggestion,
 } from '@/types/diagnosis'
+import { mockDiagnosisSnapshot, mockSearchSymbols } from '@/mocks/diagnosisMock'
 
-// 本模块只发请求、返回后端 data（信封由 client.ts 剥掉），不做面向视图的形状转换。
-// 处理中时 /result、/report、/data-quality 返回 202 + SnapshotProgress，调用方按
-// run_status 区分；轮询用 react-query 的 refetchInterval，不要在组件里手写定时器。
-// 分享端点按设计延后，这里不提供。
+const FORCE_MOCK = import.meta.env.VITE_DIAGNOSIS_MOCK === '1'
+const POLL_INTERVAL_MS = 1000
+const MAX_POLL_COUNT = 60
 
-/**
- * 提交诊断。``idempotencyKey`` 由调用方在每次「开始诊断」时生成，
- * 只在这一次操作的网络重试中复用；同键异体后端返回 409。
- */
-export const createSnapshot = (body: SnapshotRequest, idempotencyKey: string, signal?: AbortSignal) =>
-  http.post<SnapshotAccepted>('/diagnosis/snapshots', body, {
-    headers: { 'Idempotency-Key': idempotencyKey },
-    signal,
+let mockWarned = false
+function warnMockOnce() {
+  if (!mockWarned) {
+    console.warn('[diagnosis] 后端网络不可用或服务异常，已切换浏览器 mock')
+    mockWarned = true
+  }
+}
+
+function shouldFallbackToMock(error: unknown): boolean {
+  return axios.isAxiosError(error) && (!error.response || error.response.status >= 500)
+}
+
+function isProgress(
+  result: DiagnosisResult | SnapshotProgress,
+): result is SnapshotProgress {
+  return result.run_status === 'pending' || result.run_status === 'running'
+}
+
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/** 提交诊断请求。每次用户主动提交使用新的幂等键。 */
+export function postDiagnosisSnapshot(req: SnapshotRequest): Promise<SnapshotAccepted> {
+  return http.post<SnapshotAccepted>('/diagnosis/snapshots', req, {
+    headers: { 'Idempotency-Key': globalThis.crypto.randomUUID() },
   })
+}
 
-/**
- * 按新的 options 基于原快照创建新快照，原快照不变。当前后端在原数据版本可复现前
- * 一律返回 409（error.code = BASE_DATA_VERSION_UNAVAILABLE，retryable = false）。
- */
-export const recomputeSnapshot = (
-  snapshotId: string,
-  body: RecomputeRequest,
-  idempotencyKey: string,
-) =>
-  http.post<SnapshotAccepted>(`/diagnosis/snapshots/${snapshotId}/recompute`, body, {
-    headers: { 'Idempotency-Key': idempotencyKey },
-  })
+/** 读取全量结果；202/pending/running 时按文档轮询，终态（含 failed）直接返回。 */
+export async function getDiagnosisResult(snapshotId: string): Promise<DiagnosisResult> {
+  for (let attempt = 0; attempt < MAX_POLL_COUNT; attempt += 1) {
+    const result = await http.get<DiagnosisResult | SnapshotProgress>(
+      `/diagnosis/snapshots/${snapshotId}/result`,
+    )
+    if (!isProgress(result)) return result
+    await wait(POLL_INTERVAL_MS)
+  }
+  throw new Error('诊断仍在计算中，请稍后重新打开结果')
+}
 
-export const getDiagnosisResult = (snapshotId: string, signal?: AbortSignal) =>
-  http.get<DiagnosisResult | SnapshotProgress>(`/diagnosis/snapshots/${snapshotId}/result`, { signal })
+/** 一键诊断：提交 + 等待终态；仅服务不可用时整体降级 mock。 */
+export async function runDiagnosis(req: SnapshotRequest): Promise<DiagnosisResult> {
+  if (FORCE_MOCK) return mockDiagnosisSnapshot(req)
+  try {
+    const accepted = await postDiagnosisSnapshot(req)
+    return await getDiagnosisResult(accepted.snapshot_id)
+  } catch (error) {
+    if (!shouldFallbackToMock(error)) throw error
+    warnMockOnce()
+    return mockDiagnosisSnapshot(req)
+  }
+}
 
-export const getDiagnosisReport = (
-  snapshotId: string,
-  userLevel: UserLevel,
-  signal?: AbortSignal,
-  detail?: ReportDetail,
-) =>
-  http.get<ReportResponse | SnapshotProgress>(`/diagnosis/snapshots/${snapshotId}/report`, {
-    params: detail ? { user_level: userLevel, detail } : { user_level: userLevel },
-    signal,
-  })
-
-export const getDiagnosisDataQuality = (snapshotId: string, signal?: AbortSignal) =>
-  http.get<DataQualityResponse | SnapshotProgress>(
-    `/diagnosis/snapshots/${snapshotId}/data-quality`,
-    { signal },
-  )
-
-export const getPublishedOptions = (signal?: AbortSignal) =>
-  http.get<PublishedOptionsResponse>('/diagnosis/options', { signal })
-
-export const listSpecVersions = () => http.get<SpecVersionList>('/diagnosis/spec-versions')
-
-export const getCurrentSpecVersion = () =>
-  http.get<SpecVersionInfo>('/diagnosis/spec-versions/current')
-
-/**
- * 取出诊断接口的结构化错误。诊断错误体是 {request_id, error}，不走 {code, data} 信封，
- * 所以要从 Axios 错误响应里读；不是该形状时返回 null，由调用方按普通网络错误处理。
- * ``issues[].path`` 是 JSON Pointer（如 /plans/0/holdings/2/symbol），可据此定位到输入行。
- */
-export function diagnosisError(error: unknown): ErrorInfo | null {
-  if (!isAxiosError<DiagnosisErrorResponse>(error)) return null
-  const body = error.response?.data
-  if (!body || typeof body !== 'object' || !('error' in body)) return null
-  return body.error
+/** 标的搜索：代码 / 简称；服务不可用时降级到内置快照池。 */
+export async function searchSymbols(keyword?: string): Promise<SymbolSuggestion[]> {
+  if (FORCE_MOCK) return mockSearchSymbols(keyword)
+  try {
+    const res = await http.get<{
+      items: Array<Omit<SymbolSuggestion, 'asset_type'>>
+    }>('/diagnosis/instruments/search', {
+      params: { q: keyword ?? '', limit: 20 },
+    })
+    return res.items.map((item) => ({ ...item, asset_type: 'stock' }))
+  } catch (error) {
+    if (!shouldFallbackToMock(error)) throw error
+    warnMockOnce()
+    return mockSearchSymbols(keyword)
+  }
 }
