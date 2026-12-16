@@ -814,3 +814,263 @@ def test_reverify_existing_benchmarks_requires_legacy_prefix():
     conn = Mock()
     conn.execute.return_value.fetchall.return_value = [(day, 0.01)]
     assert reverify_existing_benchmarks(conn, [legacy, bare], day=day) == [legacy]
+
+
+def test_cli_refresh_empty_roe_flag_parses_and_forwards(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from gr_data.diagnosis_daily import cli
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "diagnosis-daily",
+            "prepare",
+            "--day",
+            "2026-11-06",
+            "--no-auto-replay",
+            "--refresh-empty-roe",
+        ]
+    )
+    assert args.refresh_empty_roe is True
+
+    monkeypatch.setattr("gr_data.cli._pg", lambda cfg: Mock())
+    monkeypatch.setattr("gr_data.raw.tushare.client.TushareProClient", Mock())
+    monkeypatch.setattr("gr_data.raw.ricequant.client.RqdatacClient", Mock())
+    captured: dict[str, object] = {}
+
+    def fake_prepare(pg, artifact, day, **kwargs):
+        captured.update(kwargs)
+        return {"version_id": "diag-v4-test"}
+
+    monkeypatch.setattr(cli, "prepare", fake_prepare)
+    cfg = Mock(raw_root=tmp_path, environment=SimpleNamespace(values={}))
+    assert cli.run(args, cfg) == 0
+    assert captured["refresh_empty_roe"] is True
+
+
+def test_annual_bootstrap_targets_distinguishes_true_empty_from_future_announcement(tmp_path):
+    import pandas as pd
+    from gr_data.common.paths import RawPaths
+    from gr_data.diagnosis_daily import _annual_bootstrap_targets
+
+    calls: list[tuple[str, str]] = []
+
+    class Supplier:
+        def query_all(self, endpoint, **params):
+            assert endpoint == "fina_indicator"
+            calls.append((params["ts_code"], params["period"]))
+            if params["ts_code"] == "688999.SH":
+                return pd.DataFrame()
+            # 供应商已有记录但公告日晚于目标日：不应归类为供应商空观察
+            return pd.DataFrame(
+                {
+                    "ts_code": [params["ts_code"]],
+                    "end_date": [params["period"]],
+                    "ann_date": ["20261201"],
+                    "roe_waa": [15.0],
+                    "update_flag": ["0"],
+                }
+            )
+
+    paths = RawPaths(tmp_path)
+    targets = [
+        ("688999.SH", date(2025, 12, 31)),
+        ("688999.SH", date(2024, 12, 31)),
+        ("688888.SH", date(2025, 12, 31)),
+    ]
+    frame, observed, empty_targets = _annual_bootstrap_targets(
+        paths, targets, date(2026, 11, 10), Supplier(), False
+    )
+    assert len(calls) == 3
+    assert empty_targets == [
+        ("688999.SH", date(2025, 12, 31)),
+        ("688999.SH", date(2024, 12, 31)),
+    ]
+    assert frame.height == 1 and observed.utcoffset() is not None
+
+    # reuse=True 须校验收据范围与 empty_targets 一致
+    reuse_frame, _, reuse_empty = _annual_bootstrap_targets(
+        paths, targets, date(2026, 11, 10), None, True
+    )
+    assert reuse_frame.height == 1 and reuse_empty == empty_targets
+
+    receipt = paths.dataset_dir("tushare", "daily_capture") / "annual-bootstrap.json"
+    tampered = json.loads(receipt.read_text())
+    tampered["empty_targets"] = []
+    write_json(receipt, tampered)
+    with pytest.raises(ValueError, match="empty observation receipt"):
+        _annual_bootstrap_targets(paths, targets, date(2026, 11, 10), None, True)
+
+
+def test_prepare_filters_cooled_empty_roe_and_supports_refresh_bypass(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    import gr_data.diagnosis_daily as daily
+    import pandas as pd
+    from gr_data.config.ricequant_risk import RiskOptions
+    from gr_data.diagnostic_publication import ENHANCED_BASIC_DATASETS
+
+    day = date(2025, 1, 2)
+    cooled_rows = [(2, date(2023, 12, 31))]  # 2023-12-31 冷却中，跨年新报告期 2024-12-31 未冷却
+
+    class ReadOnlyConn:
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, query, args=None):
+            assert query.startswith(("SET ", "SELECT "))
+            rows: list[tuple[object, ...]] = []
+            if "SELECT target,provider" in query:
+                rows = [(table, "tushare") for table in ENHANCED_BASIC_DATASETS]
+            elif "SELECT DISTINCT instrument_id" in query:
+                rows = [(1,)]  # 标的 1 已有年报，标的 2 缺失年报
+            elif "FROM ops.annual_roe_empty_observation" in query:
+                rows = list(cooled_rows)
+            return SimpleNamespace(fetchone=lambda: (1,), fetchall=lambda: rows)
+
+    @contextmanager
+    def fake_connect(pg):
+        yield ReadOnlyConn()
+
+    previous = {"as_of_date": day - timedelta(days=1), "data_version_id": "prev", "valid": True}
+    options = RiskOptions("v2", "sws_2021", day, day, (), {}, "verified")
+    monkeypatch.setattr(daily, "connect", fake_connect)
+    monkeypatch.setattr(daily, "latest_publication", lambda c: previous)
+    monkeypatch.setattr(daily, "get_importer_version", lambda **kwargs: "code")
+    monkeypatch.setattr(daily, "risk_options", lambda *args: options)
+    monkeypatch.setattr(daily, "fingerprints", lambda *args: {"ok": "baseline"})
+    monkeypatch.setattr(daily, "collect_tushare", lambda *args: datetime.now(timezone.utc))
+    monkeypatch.setattr(
+        daily,
+        "collect_risk",
+        lambda *args, **kwargs: {
+            "security_ids": [1, 2],
+            "quality": {"publication_eligible": True, "l4_orth_verified": True},
+            "manifest": {"observation_id": "obs-1"},
+        },
+    )
+
+    def fake_normalize(conn, paths, target_day, observed):
+        empty_indicator = pl.DataFrame(
+            schema={
+                "instrument_id": pl.Int64,
+                "end_date": pl.Date,
+                "ann_date": pl.Date,
+                "roe": pl.Decimal(precision=12, scale=6),
+                "source": pl.String,
+                "source_revision": pl.String,
+                "available_at": pl.Datetime(time_unit="us", time_zone="UTC"),
+            }
+        )
+        frames = {
+            "classify.instrument_industry": pl.DataFrame({"instrument_id": [1, 2]}),
+            "fundamental.indicator_q": empty_indicator,
+        }
+        return (
+            frames,
+            {"instruments": [{"instrument_id": 1}, {"instrument_id": 2}]},
+            {"600000.SH": 1, "688999.SH": 2},
+            target_day - timedelta(days=30),
+        )
+
+    monkeypatch.setattr(daily, "normalize_tushare", fake_normalize)
+
+    probed: list[tuple[str, str]] = []
+
+    class EmptyTushare:
+        def query_all(self, endpoint, **params):
+            assert endpoint == "fina_indicator"
+            probed.append((params["ts_code"], params["period"]))
+            return pd.DataFrame()
+
+    # 默认模式：跳过冷却中的 20231231，仅探测跨年新报告期 20241231
+    ev1 = prepare(
+        Mock(),
+        tmp_path / "run-cached",
+        day,
+        tushare=EmptyTushare(),
+        ricequant=Mock(),
+        auto_replay=False,
+    )
+    assert probed == [("688999.SH", "20241231")]
+    empty_obs = ev1["annual_roe_empty_observations"]
+    assert empty_obs["observed_day"] == "2025-01-02"
+    assert empty_obs["next_probe_day"] == "2025-01-16"
+    assert empty_obs["entries"] == [{"instrument_id": 2, "period": "2024-12-31"}]
+
+    # refresh_empty_roe=True：忽略冷却，强制重探两年报告期
+    probed.clear()
+    ev2 = prepare(
+        Mock(),
+        tmp_path / "run-refresh",
+        day,
+        tushare=EmptyTushare(),
+        ricequant=Mock(),
+        auto_replay=False,
+        refresh_empty_roe=True,
+    )
+    assert probed == [("688999.SH", "20241231"), ("688999.SH", "20231231")]
+    assert len(ev2["annual_roe_empty_observations"]["entries"]) == 2
+
+
+def test_sync_annual_roe_empty_observations_clears_arrived_and_skips_reinsert():
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from typing import Any, cast
+
+    from gr_data.diagnosis_daily import _sync_annual_roe_empty_observations
+
+    executed: list[tuple[str, Any]] = []
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self.rowcount = 0
+
+        def execute(self, sql_text, params=None):
+            executed.append((sql_text, params))
+            self.rowcount = 2
+
+        def executemany(self, sql_text, params):
+            rows = list(params)
+            executed.append((sql_text, rows))
+            self.rowcount = len(rows)
+
+    class FakeConn:
+        @contextmanager
+        def cursor(self):
+            yield FakeCursor()
+
+    # 标的 1 与标的 2 均已到达 12-31 年报，标的 3 探测为空
+    indicator_frame = pl.DataFrame(
+        {
+            "instrument_id": [1, 2],
+            "end_date": [date(2025, 12, 31), date(2025, 12, 31)],
+            "ann_date": [date(2026, 4, 20), date(2026, 4, 21)],
+            "roe": [Decimal("0.12"), Decimal("0.15")],
+            "source": ["tushare", "tushare"],
+            "source_revision": ["0", "0"],
+            "available_at": [datetime.now(timezone.utc), datetime.now(timezone.utc)],
+        }
+    )
+    empty_evidence = {
+        "source": "tushare",
+        "observed_day": "2026-04-22",
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "next_probe_day": "2026-05-06",
+        "entries": [
+            {"instrument_id": 2, "period": "2024-12-31"},  # 已到 2025 年报，不得再写空观察
+            {"instrument_id": 3, "period": "2025-12-31"},
+        ],
+    }
+    stats = _sync_annual_roe_empty_observations(
+        cast("Any", FakeConn()), indicator_frame, empty_evidence
+    )
+    assert stats == {"cleared": 2, "recorded": 1}
+    assert executed[0][0].startswith("DELETE FROM ops.annual_roe_empty_observation")
+    assert executed[0][1] == ("tushare", [1, 2])
+    assert len(executed[1][1]) == 1 and executed[1][1][0][1] == 3

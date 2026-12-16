@@ -68,8 +68,8 @@ WHERE status IS NULL AND result_payload IS NULL;
 - **目录构建**：沿用 V1 规则通过 `/srv/getrich/ops/deploy-release.sh` 离线构建 V2 的 `app`（`--package gr-api --no-dev --no-editable`）与 `etl`（保留 `.git` 的干净检出，`--package gr-data --package gr-db --no-dev`，**严禁 `--no-editable`**）。
 - **环境文件**：`api-prod.env` 与 `data-prod.env` **无需新增必填变量或外部密钥**；保持 `GETRICH_DIAG_PUBLICATIONS_ENABLED=true`、`STRICT_MODE=true`、`GETRICH_ALLOW_MOCK_AUTH=false`、`GETRICH_WORKER_BACKEND=inproc`。
 - **现有运维脚本兼容**：
-  - `/srv/getrich/ops/run-v1-daily.py`：沿用 `gr-data --config /srv/getrich/config/daily-native.yaml diagnosis-daily run --probe-upstream`，升级 `current/etl` 后自动切换为 `diag-publication-v4` 并默认开启全市场回放自动封存（`pa12-universe-v2`），无需改动定时参数。
-  - `/srv/getrich/ops/run-backup.py` 与 `/srv/getrich/ops/run-health.py`：保持兼容，无需改脚本逻辑（`run-health.py` 已解耦 `v1_diagnosis_only` 硬编码）。
+  - `/srv/getrich/ops/run-v1-daily.py`：沿用 `gr-data --config /srv/getrich/config/daily-native.yaml diagnosis-daily run --probe-upstream`，升级 `current/etl` 后自动切换为 `diag-publication-v4` 并默认开启全市场回放自动封存（`pa12-universe-v2`），无需改动定时参数。自 `068_annual_roe_empty_observation.sql` 起，无年报新股探测为空后会写入 `ops.annual_roe_empty_observation` 冷却 14 天（跨年新报告期、到期或真实年报到达后自动重探/清理）；如财报季或发现 Tushare 补录历史年报需立即强制重查，可手工临时附加 `--refresh-empty-roe`。
+  - `/srv/getrich/ops/run-backup.py` 与 `/srv/getrich/ops/run-health.py`：保持兼容，无需改脚本逻辑（`run-health.py` 已解耦 `v1_diagnosis_only` 硬编码）；后续在生产侧基于腾讯云官方 `coscli` 扩展 `/srv/getrich/ops/run-backup.py` 接入异地加密备份的运维方案见 §6。
 
 ### 3.2 首次 `v4` 日更与日界行为注意
 
@@ -174,3 +174,96 @@ SQL
 ```
 
    - 核验 `ops.schema_migrations` 与目标备份一致（回退 V1 为 `57 | 056_diag_enhanced_metrics.sql`）、`diag_new_internal_table` 事件触发器已启用、最新 `diag.data_publication` 的 `valid = t` 且快照/行情行数吻合后，再将 `/srv/getrich/current/{app,etl}` `ln -sfn` 指回目标发布目录并重启服务。
+
+---
+
+## 6. 异地自动加密备份运维接入方案（腾讯云官方 COSCLI）
+
+> **状态：生产运维配置待实施（未完成真实上传与 L3 还原验收前，不视为已完成）**。
+> 数据库备份与异地归档属于生产运维职责：**仓库内不自行实现 COS API，也不引入腾讯云 Python SDK**；文件传输统一采用腾讯云官方 `coscli`，直接复用生产云服务器仓外现有的 `/srv/getrich/ops/run-backup.py`，在原有本地备份流程之后扩展上传环节。
+
+### 6.1 腾讯云 COS 侧配置与最小权限基线
+
+全部云端配置均在腾讯云控制台完成，凭证与加密口令仅保存在仓外 `0600` 文件中，严禁写入仓库：
+
+1. **存储桶与容灾**：
+   - 创建与生产 CVM **同一地域**的**私有读写**存储桶，开启**多可用区（MAZ）**容灾；使用官方同地域默认域名 `<bucket>.cos.<region>.myqcloud.com`，在同地域腾讯云 CVM 上自动走内网免上下行流量费。
+   - 配置**生命周期管理**规则（例如 7 天后沉降为低频存储 `MAZ_STANDARD_IA` / `STANDARD_IA`，30 或 90 天后自动过期清理），由 COS 侧统一管控留存周期。
+2. **CAM 子账号最小权限与防覆盖**：
+   - 为备份任务单独创建 CAM 子账号（严禁使用主账号密钥），仅授予目标桶备份前缀的 `PutObject`、`HeadObject`（供 `coscli stat`/`hash` 校验）、分片上传相关权限（`InitiateMultipartUpload`、`UploadPart`、`CompleteMultipartUpload`、`AbortMultipartUpload`），**明确不授予 `DeleteObject` / `DeleteBucket` 权限**。
+   - 开启存储桶**多版本控制（Versioning）**（按需配合历史版本生命周期清理或对象锁定），防止凭证泄露时通过 `PutObject` 覆盖破坏既有历史归档。
+3. **凭证与加密密钥隔离**：
+   - `coscli` 配置文件（如 `/srv/getrich/config/cos.yaml`，权限 `0600`）仅存放子账号凭证、桶名、地域与存储别名。
+   - 客户端加密口令独立存于仓外环境变量文件（如 `/srv/getrich/config/backup-cos.env`，权限 `0600`），并另行离线保管，严禁存入仓库、日志或 COS。
+
+### 6.2 复用 `/srv/getrich/ops/run-backup.py` 的扩展流程与约束
+
+在现有 `/srv/getrich/ops/run-backup.py` 原有「一致性 `pg_dump -Fc` → `pg_restore --list` 校验 → `.sha256` 收据落盘 → 本地滚动保留」流程完成后，按以下约束衔接 `coscli` 上传：
+
+1. **隔离失败边界（本地备份不可破坏）**：本地 `.dump` 与 `.sha256` 收据先落盘验收；COS 加密、上传或远端核验任一环节失败时，**严禁删除、修改或覆盖本地已验收的有效备份**。
+2. **客户端流式加密与双 SHA-256 清单**：
+   - 在 `/srv/getrich/state/backups/` 同分区的隐藏临时目录（权限 `0700`，避免打爆小容量 `/tmp`）中调用系统 `openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:GR_BACKUP_ENC_PASS` 流式加密生成 `<name>.dump.enc`（口令仅经子进程环境变量传递，不进入命令行参数与日志）；
+   - 流式计算明文与密文双 SHA-256，生成 `<name>.manifest.json`（记录原始文件名、原始大小、`raw_sha256`、加密参数、`uploaded_sha256`、时间戳与存储类型）；上传完成或异常退出时统一清理临时密文目录。
+3. **官方 COSCLI 上传与上传结果检查**：
+   - 使用 `-c /srv/getrich/config/cos.yaml` 显式指定仓外配置调用官方 `coscli cp`（大文件由 `coscli` 自动执行分片上传与断点续传，配合 `--storage-class` 与 `--meta` 写入 `x-cos-meta-raw-sha256` / `x-cos-meta-upload-sha256` / `x-cos-meta-encrypted` 与服务端加密）；
+   - **先传密文对象，校验通过后再传 `.manifest.json`**：校验 `coscli cp` 退出码为 `0`，并通过 `coscli stat` / `coscli hash` 核验远端对象已落盘、大小与哈希/元数据匹配后，再上传 `.manifest.json` 并再次核验，杜绝“远端对象与清单不一致”。
+4. **幂等跳过与失败补传**：
+   - 每次执行扫描本地待同步的有效 `.dump`（如保留窗口内最新 2 份），结合仓外同步状态文件与 `coscli stat` 核对：若远端密文对象与 `.manifest.json` 均存在且 `raw_sha256` 一致，则**幂等跳过**不重复传输；
+   - 若上次 COS 侧网络中断或上传失败，本地有效 `.dump` 仍在保留窗口内且未登记成功，下次定时运行（或手工重试）自动触发**失败补传**。
+5. **飞书失败告警**：
+   - 加密失败、`coscli` 非零退出或远端结果校验失败时，复用 `gr_tools.notify.FeishuNotifier` 发送 `level="error"` 告警卡片（包含失败文件名、阶段与摘要，不输出凭证与口令），并记录运行日志。
+
+示例命令参考（以生产服务器实际安装的 `coscli` 版本 `--help` 为准）：
+
+```bash
+# 1. 上传密文归档（大文件自动分片与断点续传）
+coscli cp /srv/getrich/state/backups/.enc-tmp/<name>.dump.enc \
+  cos://<bucket-alias>/getrich/pg-backups/daily/<name>.dump.enc \
+  -c /srv/getrich/config/cos.yaml \
+  --storage-class MAZ_STANDARD \
+  --meta="x-cos-server-side-encryption:AES256#x-cos-meta-raw-sha256:<raw_sha>#x-cos-meta-upload-sha256:<enc_sha>#x-cos-meta-encrypted:true"
+
+# 2. 远端结果检查（核验对象存在、大小、元数据与哈希）
+coscli stat cos://<bucket-alias>/getrich/pg-backups/daily/<name>.dump.enc \
+  -c /srv/getrich/config/cos.yaml
+coscli hash cos://<bucket-alias>/getrich/pg-backups/daily/<name>.dump.enc \
+  -c /srv/getrich/config/cos.yaml
+
+# 3. 密文核验通过后再上传 manifest 清单
+coscli cp /srv/getrich/state/backups/.enc-tmp/<name>.manifest.json \
+  cos://<bucket-alias>/getrich/pg-backups/daily/<name>.manifest.json \
+  -c /srv/getrich/config/cos.yaml \
+  --storage-class MAZ_STANDARD \
+  --meta="x-cos-server-side-encryption:AES256#x-cos-meta-raw-sha256:<raw_sha>#x-cos-meta-upload-sha256:<enc_sha>#x-cos-meta-encrypted:true"
+```
+
+### 6.3 生产接入验收门禁与解密还原流程
+
+在将本项标记为完成前，必须在生产/隔离环境完成一次端到端真实演练：
+
+1. 通过 `/srv/getrich/ops/run-backup.py` 完成一次真实加密上传与 `coscli stat`/`hash` 校验，并确认重复运行可幂等跳过、人为模拟上传失败时本地 `.dump` 完好且飞书告警送达、恢复后自动补传成功；
+2. 使用 `coscli cp` 拉回 `<name>.dump.enc` 与 `<name>.manifest.json`，完成解密校验后按 §5 执行一次隔离库 TimescaleDB L3 还原验证（含 `pre_restore` → `pg_restore` → `post_restore` → 补挂 `054` 触发器 → `ANALYZE` → `publication_is_valid() = t`）：
+
+```bash
+# 1. 从 COS 拉回密文与清单
+coscli cp cos://<bucket-alias>/getrich/pg-backups/daily/<name>.dump.enc ./<name>.dump.enc \
+  -c /srv/getrich/config/cos.yaml
+coscli cp cos://<bucket-alias>/getrich/pg-backups/daily/<name>.manifest.json ./<name>.manifest.json \
+  -c /srv/getrich/config/cos.yaml
+
+# 2. 核对密文 SHA-256 与 manifest.json 的 uploaded_sha256 一致
+sha256sum <name>.dump.enc
+
+# 3. 流式解密（口令经环境变量传递，不进入命令参数历史）
+read -rsp "Backup passphrase: " GR_BACKUP_ENC_PASS && echo
+export GR_BACKUP_ENC_PASS
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+  -in <name>.dump.enc \
+  -out <name>.dump \
+  -pass env:GR_BACKUP_ENC_PASS
+unset GR_BACKUP_ENC_PASS
+
+# 4. 核对明文 SHA-256 与 manifest.json 的 raw_sha256 一致，并验证 pg_restore 目录可读
+sha256sum <name>.dump
+pg_restore --list <name>.dump > /dev/null
+```

@@ -10,7 +10,7 @@ import os
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from hashlib import sha256
 from io import BytesIO
@@ -53,7 +53,7 @@ from gr_data.ingest.tushare.replay_actions import rebuild_delisting_audit, write
 
 from ._bridge import publication_connection
 from .collect import (
-    collect_annual_backfill,
+    collect_annual_backfill_targets,
     collect_risk,
     collect_tushare,
     normalize_tushare,
@@ -111,6 +111,7 @@ V4_METRICS = sorted(
 )
 METRICS = V4_METRICS
 CONTRACT = "diag-publication-v4"
+DEFAULT_EMPTY_ROE_TTL_DAYS = 14
 _CONTRACTS = {
     c.qualified: c
     for c in (
@@ -231,32 +232,58 @@ def _lock_prepare(
     return locked
 
 
-def _annual_bootstrap(
-    paths: RawPaths, symbols: list[str], day: date, source: Any, reuse: bool
-) -> tuple[pl.DataFrame, datetime]:
-    years = [day.year - 1, day.year - 2]
+def _annual_bootstrap_targets(
+    paths: RawPaths,
+    targets: list[tuple[str, date]],
+    day: date,
+    source: Any,
+    reuse: bool,
+) -> tuple[pl.DataFrame, datetime, list[tuple[str, date]]]:
+    ordered = sorted(set(targets), key=lambda item: (item[0], -item[1].year))
     files = [
-        paths.dataset_file("tushare", "fina_indicator", f"annual-bootstrap/{code}/{year}1231")
-        for code in symbols
-        for year in years
+        (
+            code,
+            period_date,
+            paths.dataset_file(
+                "tushare", "fina_indicator", f"annual-bootstrap/{code}/{period_date:%Y%m%d}"
+            ),
+        )
+        for code, period_date in ordered
     ]
     receipt = paths.dataset_dir("tushare", "daily_capture") / "annual-bootstrap.json"
     if not reuse:
-        frame, observed = collect_annual_backfill(source, paths, symbols, day)
+        frame, observed, empty_targets = collect_annual_backfill_targets(
+            source, paths, ordered, day
+        )
         proof = json.loads(receipt.read_text())
-        proof["files"] = {str(p.relative_to(paths.root)): file_hash(p) for p in files}
+        proof["files"] = {str(p.relative_to(paths.root)): file_hash(p) for _, _, p in files}
         write_json(receipt, proof)
-        return frame, observed
+        return frame, observed, empty_targets
     proof = json.loads(receipt.read_text())
-    if proof["years"] != years or sorted(proof["symbols"]) != sorted(symbols):
-        raise ValueError("Annual bootstrap scope differs")
+    expected_pairs = [[code, str(period_date)] for code, period_date in ordered]
+    if "targets" in proof:
+        if proof["targets"] != expected_pairs:
+            raise ValueError("Annual bootstrap scope differs")
+    else:
+        expected_years = sorted({period_date.year for _, period_date in ordered}, reverse=True)
+        expected_symbols = sorted({code for code, _ in ordered})
+        if (
+            proof.get("years") != expected_years
+            or sorted(proof.get("symbols", ())) != expected_symbols
+            or len(ordered) != len(expected_symbols) * len(expected_years)
+        ):
+            raise ValueError("Annual bootstrap scope differs")
     frames = []
-    for p in files:
+    observed_empty: list[tuple[str, date]] = []
+    for code, period_date, p in files:
         content = p.read_bytes()
         if sha256(content).hexdigest() != proof["files"].get(str(p.relative_to(paths.root))):
             raise ValueError("Annual bootstrap checksum mismatch")
-        frames.append(pl.read_parquet(BytesIO(content)))
-    frame = pl.concat(frames, how="vertical_relaxed")
+        item_frame = pl.read_parquet(BytesIO(content))
+        if item_frame.height == 0:
+            observed_empty.append((code, period_date))
+        frames.append(item_frame)
+    frame = pl.concat(frames, how="vertical_relaxed") if frames else pl.DataFrame()
     observed = datetime.fromisoformat(proof["observed_at"])
     if (
         frame.height != proof["rows"]
@@ -264,7 +291,99 @@ def _annual_bootstrap(
         or observed > datetime.now(timezone.utc)
     ):
         raise ValueError("Invalid annual bootstrap receipt")
+    if "empty_targets" in proof:
+        recorded_empty = [
+            (str(code), date.fromisoformat(str(period_raw)))
+            for code, period_raw in proof["empty_targets"]
+        ]
+        if recorded_empty != observed_empty:
+            raise ValueError("Invalid annual bootstrap empty observation receipt")
+    return frame, observed, observed_empty
+
+
+def _annual_bootstrap(
+    paths: RawPaths, symbols: list[str], day: date, source: Any, reuse: bool
+) -> tuple[pl.DataFrame, datetime]:
+    targets = [
+        (code, date(year, 12, 31))
+        for code in sorted(symbols)
+        for year in (day.year - 1, day.year - 2)
+    ]
+    frame, observed, _ = _annual_bootstrap_targets(paths, targets, day, source, reuse)
     return frame, observed
+
+
+def _sync_annual_roe_empty_observations(
+    conn: psycopg.Connection,
+    indicator_frame: pl.DataFrame,
+    empty_evidence: dict[str, Any] | None,
+) -> dict[str, int]:
+    """在阶段 B 发布事务内同步空观察冷却表：先清已到年报，再幂等写入本次空观察。"""
+    cleared = 0
+    arrived_instruments: set[tuple[str, int]] = set()
+    if not indicator_frame.is_empty():
+        for row in indicator_frame.select("source", "instrument_id", "end_date").iter_rows():
+            src, iid, end_date = str(row[0]), int(row[1]), row[2]
+            if isinstance(end_date, date) and (end_date.month, end_date.day) == (12, 31):
+                arrived_instruments.add((src, iid))
+        if arrived_instruments:
+            # 一旦某标的已有任意一期 12-31 年报入库，后续即退出 bootstrap 集合，
+            # 按 source 分组批量清理该标的全部历史空观察行，并准确累计删除行数。
+            by_source: dict[str, list[int]] = {}
+            for src, iid in sorted(arrived_instruments):
+                by_source.setdefault(src, []).append(iid)
+            with conn.cursor() as cur:
+                for src, iids in by_source.items():
+                    cur.execute(
+                        "DELETE FROM ops.annual_roe_empty_observation "
+                        "WHERE source=%s AND instrument_id=ANY(%s)",
+                        (src, iids),
+                    )
+                    cleared += max(cur.rowcount, 0)
+
+    upserted = 0
+    if empty_evidence:
+        source = str(empty_evidence.get("source") or "")
+        if source != "tushare":
+            raise ValueError("Unsupported annual ROE empty observation source")
+        observed_day = date.fromisoformat(str(empty_evidence["observed_day"]))
+        observed_at = datetime.fromisoformat(str(empty_evidence["observed_at"]))
+        if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+            raise ValueError("Annual ROE empty observation timestamp must be timezone aware")
+        next_probe_day = date.fromisoformat(str(empty_evidence["next_probe_day"]))
+        if next_probe_day < observed_day:
+            raise ValueError("Annual ROE empty observation next_probe_day precedes observed_day")
+        rows_to_upsert: list[tuple[str, int, date, date, datetime, date]] = []
+        for entry in empty_evidence.get("entries") or ():
+            iid = int(entry["instrument_id"])
+            period = date.fromisoformat(str(entry["period"]))
+            if (period.month, period.day) != (12, 31):
+                raise ValueError("Annual ROE empty observation period must be December 31")
+            if (source, iid) in arrived_instruments:
+                continue
+            rows_to_upsert.append((source, iid, period, observed_day, observed_at, next_probe_day))
+        if rows_to_upsert:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO ops.annual_roe_empty_observation ("
+                    "source,instrument_id,period,observed_day,observed_at,next_probe_day,empty_count"
+                    ") VALUES (%s,%s,%s,%s,%s,%s,1) "
+                    "ON CONFLICT (source,instrument_id,period) DO UPDATE SET "
+                    "observed_day=EXCLUDED.observed_day,"
+                    "observed_at=EXCLUDED.observed_at,"
+                    "next_probe_day=EXCLUDED.next_probe_day,"
+                    "empty_count=ops.annual_roe_empty_observation.empty_count+1,"
+                    "updated_at=now() "
+                    "WHERE ops.annual_roe_empty_observation.observed_at IS DISTINCT FROM "
+                    "EXCLUDED.observed_at "
+                    "OR ops.annual_roe_empty_observation.observed_day IS DISTINCT FROM "
+                    "EXCLUDED.observed_day "
+                    "OR ops.annual_roe_empty_observation.next_probe_day IS DISTINCT FROM "
+                    "EXCLUDED.next_probe_day",
+                    rows_to_upsert,
+                )
+                upserted = len(rows_to_upsert)
+    return {"cleared": cleared, "recorded": upserted}
 
 
 @_lock_prepare
@@ -280,8 +399,12 @@ def prepare(
     auto_replay: bool = False,
     benchmark_starts: Mapping[str, date] = DEFAULT_BENCHMARK_STARTS,
     tushare_token: str = "",
+    refresh_empty_roe: bool = False,
+    empty_roe_ttl_days: int = DEFAULT_EMPTY_ROE_TTL_DAYS,
 ) -> dict:
     """阶段A：只读PG，网络与预检均在发布屏障之外；失败仅落盘报告。"""
+    if isinstance(empty_roe_ttl_days, bool) or empty_roe_ttl_days < 1:
+        raise ValueError("empty_roe_ttl_days must be a positive integer")
     if auto_replay and replay_bundle:
         raise ValueError("Conflicting replay modes")
     if auto_replay:
@@ -391,9 +514,33 @@ def prepare(
                 ).fetchall()
             }
             known_financial_ids.update(frames["fundamental.indicator_q"]["instrument_id"])
-            bootstrap = [
+            bootstrap_symbols = sorted(
                 symbol for symbol, iid in symbols.items() if iid not in known_financial_ids
+            )
+            target_periods = [date(year, 12, 31) for year in (day.year - 1, day.year - 2)]
+            all_bootstrap_targets = [
+                (symbol, period_date)
+                for symbol in bootstrap_symbols
+                for period_date in target_periods
             ]
+            cooled_empty_roe: set[tuple[int, date]] = set()
+            if bootstrap_symbols and not refresh_empty_roe:
+                bootstrap_ids = [symbols[symbol] for symbol in bootstrap_symbols]
+                cooled_empty_roe = {
+                    (int(r[0]), r[1])
+                    for r in conn.execute(
+                        "SELECT instrument_id,period FROM ops.annual_roe_empty_observation "
+                        "WHERE source='tushare' AND instrument_id=ANY(%s) "
+                        "AND period=ANY(%s) AND next_probe_day>%s",
+                        (bootstrap_ids, target_periods, day),
+                    ).fetchall()
+                }
+            bootstrap_targets = [
+                (symbol, period_date)
+                for symbol, period_date in all_bootstrap_targets
+                if (symbols[symbol], period_date) not in cooled_empty_roe
+            ]
+            skipped_empty_roe_count = len(all_bootstrap_targets) - len(bootstrap_targets)
             replay_meta = (
                 prepare_replay_bundle(
                     conn, replay_bundle, artifact=artifact, day=day, symbol_ids=symbols
@@ -417,10 +564,11 @@ def prepare(
                 token=tushare_token,
                 reuse=reuse_raw is not None,
             )
-        if bootstrap:
+        empty_roe_evidence: dict[str, Any] | None = None
+        if bootstrap_targets:
             phase = "annual_financial_bootstrap"
-            extra, fiscal_observed = _annual_bootstrap(
-                paths, bootstrap, day, tushare, reuse_raw is not None
+            extra, fiscal_observed, empty_targets = _annual_bootstrap_targets(
+                paths, bootstrap_targets, day, tushare, reuse_raw is not None
             )
             frames["fundamental.indicator_q"] = pl.concat(
                 [
@@ -429,6 +577,29 @@ def prepare(
                         extra, symbol_ids=symbols, as_of=day, observed_at=fiscal_observed
                     ),
                 ]
+            )
+            if empty_targets:
+                empty_roe_evidence = {
+                    "source": "tushare",
+                    "observed_day": str(day),
+                    "observed_at": fiscal_observed.isoformat(),
+                    "next_probe_day": str(day + timedelta(days=empty_roe_ttl_days)),
+                    "ttl_days": empty_roe_ttl_days,
+                    "entries": [
+                        {"instrument_id": symbols[sym], "period": str(period_date)}
+                        for sym, period_date in empty_targets
+                    ],
+                }
+        if bootstrap_symbols:
+            log.info(
+                "Annual ROE bootstrap day=%s candidates=%d skipped_cached=%d probed=%d "
+                "empty=%d refresh=%s",
+                day,
+                len(all_bootstrap_targets),
+                skipped_empty_roe_count,
+                len(bootstrap_targets),
+                len(empty_roe_evidence["entries"]) if empty_roe_evidence else 0,
+                refresh_empty_roe,
             )
         phase = "ricequant_capture_preflight"
         risk = (
@@ -475,6 +646,11 @@ def prepare(
             "raw_root": str(paths.root.resolve()),
             **({"replay_bundle": replay_meta} if replay_meta is not None else {}),
             **({"replay_universe": universe_meta} if universe_meta is not None else {}),
+            **(
+                {"annual_roe_empty_observations": empty_roe_evidence}
+                if empty_roe_evidence is not None
+                else {}
+            ),
             **attempt_metadata,
         }
         evidence["artifact_hash"] = digest(evidence)
@@ -757,6 +933,11 @@ async def _apply(
         c,
         frames["fundamental.indicator_q"],
         expected_owner=data["owners"].get("fundamental.indicator_q"),
+    )
+    _sync_annual_roe_empty_observations(
+        conn,
+        frames["fundamental.indicator_q"],
+        data.get("annual_roe_empty_observations"),
     )
     replay_manifest: dict[str, Any] | None = None
     delisting_audit = None

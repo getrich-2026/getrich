@@ -130,50 +130,86 @@ def collect_tushare(client: Any, paths: RawPaths, day: date, previous: date) -> 
     return observed
 
 
-def collect_annual_backfill(
-    client: Any, paths: RawPaths, symbols: list[str], day: date
-) -> tuple[pl.DataFrame, datetime]:
-    """新在市证券没有年度基线时补最近两年；不把旧公告遗漏在日增量之外。"""
+def collect_annual_backfill_targets(
+    client: Any,
+    paths: RawPaths,
+    targets: list[tuple[str, date]],
+    day: date,
+) -> tuple[pl.DataFrame, datetime, list[tuple[str, date]]]:
+    """按 (symbol, period) 探测缺失年度 ROE；精确记录供应商返回空的条目。
+
+    Args:
+        client: Tushare 客户端。
+        paths: 阶段 A 原始数据目录。
+        targets: 待探测的 ``(symbol, period_date)`` 列表，``period_date`` 须为 12-31。
+        day: 目标诊断交易日。
+
+    Returns:
+        ``(raw_frame, observed_at, empty_targets)`` 三元组；``empty_targets`` 仅包含
+        供应商原始返回 0 行的 ``(symbol, period_date)``，不含未来公告日过滤结果。
+    """
+    ordered = sorted(set(targets), key=lambda item: (item[0], -item[1].year))
     frames = []
-    for symbol in sorted(symbols):
+    empty_targets: list[tuple[str, date]] = []
+    for symbol, period_date in ordered:
         if re.fullmatch(r"[0-9]{6}\.(SH|SZ)", symbol) is None:
             raise ValueError("Unsupported annual bootstrap symbol")
-        for year in (day.year - 1, day.year - 2):
-            period = f"{year}1231"
-            frame = client.query_all(
-                "fina_indicator",
-                ts_code=symbol,
-                period=period,
-                fields="ts_code,end_date,ann_date,roe_waa,update_flag",
+        if (period_date.month, period_date.day) != (12, 31) or period_date > day:
+            raise ValueError("Unsupported annual bootstrap period")
+        period = period_date.strftime("%Y%m%d")
+        frame = client.query_all(
+            "fina_indicator",
+            ts_code=symbol,
+            period=period,
+            fields="ts_code,end_date,ann_date,roe_waa,update_flag",
+        )
+        if not frame.empty and (
+            not frame["ts_code"].eq(symbol).all()
+            or not frame["end_date"].astype(str).eq(period).all()
+        ):
+            raise ValueError("Annual bootstrap source ignored identity or period filter")
+        if frame.empty:
+            empty_targets.append((symbol, period_date))
+            frame = pd.DataFrame(
+                columns=["ts_code", "end_date", "ann_date", "roe_waa", "update_flag"]
             )
-            if not frame.empty and (
-                not frame["ts_code"].eq(symbol).all()
-                or not frame["end_date"].astype(str).eq(period).all()
-            ):
-                raise ValueError("Annual bootstrap source ignored identity or period filter")
-            if frame.empty:
-                frame = pd.DataFrame(
-                    columns=["ts_code", "end_date", "ann_date", "roe_waa", "update_flag"]
-                )
-            write_parquet(
-                frame,
-                paths.dataset_file(
-                    "tushare", "fina_indicator", f"annual-bootstrap/{symbol}/{period}"
-                ),
-            )
-            frames.append(frame)
+        write_parquet(
+            frame,
+            paths.dataset_file("tushare", "fina_indicator", f"annual-bootstrap/{symbol}/{period}"),
+        )
+        frames.append(frame)
     observed = datetime.now(timezone.utc)
-    raw = pd.concat(frames, ignore_index=True)
+    if frames:
+        raw = pd.concat(frames, ignore_index=True)
+    else:
+        raw = pd.DataFrame(columns=["ts_code", "end_date", "ann_date", "roe_waa", "update_flag"])
+    symbols = sorted({symbol for symbol, _ in ordered})
+    years = sorted({period_date.year for _, period_date in ordered}, reverse=True)
     write_json(
         paths.dataset_dir("tushare", "daily_capture") / "annual-bootstrap.json",
         {
             "symbols": symbols,
+            "years": years,
+            "targets": [[symbol, str(period_date)] for symbol, period_date in ordered],
+            "empty_targets": [[symbol, str(period_date)] for symbol, period_date in empty_targets],
             "observed_at": observed,
             "rows": len(raw),
-            "years": [day.year - 1, day.year - 2],
         },
     )
-    return pl.from_pandas(raw), observed
+    return pl.from_pandas(raw), observed, empty_targets
+
+
+def collect_annual_backfill(
+    client: Any, paths: RawPaths, symbols: list[str], day: date
+) -> tuple[pl.DataFrame, datetime]:
+    """新在市证券没有年度基线时补最近两年；不把旧公告遗漏在日增量之外。"""
+    targets = [
+        (symbol, date(year, 12, 31))
+        for symbol in sorted(symbols)
+        for year in (day.year - 1, day.year - 2)
+    ]
+    frame, observed, _ = collect_annual_backfill_targets(client, paths, targets, day)
+    return frame, observed
 
 
 class _PreparationConnection:

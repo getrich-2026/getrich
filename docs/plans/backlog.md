@@ -13,7 +13,7 @@ V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`dia
 | 待跟进项 | 完成条件与验收门禁 |
 | --- | --- |
 | **接入续期后收紧 JWT 有效期** | 前端接通 `/v1/auth/refresh` 并验证令牌轮换、续期失败退出后，再将生产环境 `JWT_EXPIRE_MINUTES` 调整为 30～60 分钟。代码默认值仍为 `1440`。停用账号的实时校验按[发布指南](../guides/v2-release-cutover.md)验收。 |
-| **异机备份拉回与自动化同步** | 米筐授权已确认到期自动续期；云端 `/srv/getrich/state/backups/` 最新滚动 `.dump` 需持续定期拉回异机留存独立副本，后续开放真实用户前补齐自动异地同步（灾备还原严格按 [V2 发布切换指南 §5](../guides/v2-release-cutover.md#5-分级回退与-timescaledb-恢复规程) 补挂 `054` 内部表触发器并执行 `ANALYZE;`）。 |
+| **异地自动备份接入（腾讯云官方 COSCLI，生产运维配置）** | 米筐授权已确认到期自动续期；方案已明确为**生产运维配置任务**（仓库内不自研 COS API、不引入腾讯云 SDK）：在腾讯云侧完成开桶（同地域多 AZ、版本控制、生命周期、无 `DeleteObject` 最小权限 CAM 子账号），并在生产云服务器仓外 `/srv/getrich/ops/run-backup.py` 原有本地 `pg_dump` 验收流程后扩展 `coscli` 上传（含客户端加密、双 SHA-256 校验、远端结果检查、幂等跳过与失败补传、飞书失败告警，且上传失败不破坏本地有效备份，详见 [V2 发布切换指南 §6](../guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli)）。**验收门禁**：完成真实上传、远端核验、下载解密与一次 TimescaleDB L3 还原验证后方可关闭；此前持续定期人工拉回独立副本。 |
 | **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前联调期为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP `:8080`；境内域名 ICP 备案完成后，按 `api.<domain>` 签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
 
 ---
@@ -58,7 +58,7 @@ V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`dia
 | --- | --- |
 | **全供应商通用可靠采集协议** | 按 [可靠采集实施计划](gr-data-reliability-implementation-plan.md) 推进通用状态机、quarantine、不可变观察与收据闭环（诊断 V1 与米筐风险已先行建立专用闭环）。 |
 | **Tushare 停复牌空响应与日线重复键** | 区分当日尚未发布的 `suspend_d` 空响应与合法无停牌，明确同一证券同一交易日出现冲突日线时的处理规则。 |
-| **无年报新股重复回查与旧列注释跟进** | `diagnosis_daily` 对尚无 `12-31` 年报记录的新股每日重复请求 `fina_indicator` 空结果，后续可加空观察缓存；`038_fundamental.sql` 与 `039_classify.sql` 的旧占位列注释待通过新注释迁移刷新（严禁改已记账 SQL）。 |
+| **旧列注释跟进** | 新股无年报重复回查已通过 `068_annual_roe_empty_observation.sql`（14 天冷却 + `--refresh-empty-roe`）收口；`038_fundamental.sql` 与 `039_classify.sql` 的旧占位列注释待通过新注释迁移刷新（严禁改已记账 SQL）。 |
 | **ETF 剩余 120 键 `fund_adj` 与填充值溯源** | 364 只 ETF 的 16,132 行米筐观察值已按 `provider_fill_possible=true` 准入，剩余 4 只 ETF 共 120 个交易日因 Tushare `fund_adj` 仍为空暂缓（不默认填 `1`）；ETF 专项研究前另行溯源。 |
 | **北交所待核项与期货完整日历** | `ops.tushare_bj_pending` 存量待处理记录与六所期货完整交易日历写入方案留待对应品种开放前专项核实。 |
 | **期权多方法表与 Greeks 精度扩展** | 期权正式发布继续关闭（[D-026](../../.agents/brain/DECISIONS.md#d-026)）；后续开放前需审定 `market.option_greeks_1d` 的 `theta`/`vega`/`rho` 扩 `NUMERIC(20,8)` 或新建多方法 `market.rq_option_greeks`、郑商所原生指标口径及 `opt_mins` 分钟权限。 |

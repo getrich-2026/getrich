@@ -40,6 +40,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="采集前轻量探测米筐同日 v2 暴露是否就绪；未就绪时零写退出 0",
     )
+    parser.add_argument(
+        "--refresh-empty-roe",
+        action="store_true",
+        help="忽略空观察冷却记录，强制重查缺年报标的的 Tushare 年报 ROE",
+    )
     parser.set_defaults(func=run)
 
 
@@ -64,6 +69,7 @@ def run(args: argparse.Namespace, cfg: Config) -> int:
     artifact = requested_artifact
     current_day: date | None = getattr(args, "day", None)
     probe_enabled = bool(getattr(args, "probe_upstream", False))
+    refresh_empty_roe = bool(getattr(args, "refresh_empty_roe", False))
     bundle = getattr(args, "replay_bundle", None)
     auto = bundle is None and not getattr(args, "no_auto_replay", False)
     try:
@@ -127,6 +133,7 @@ def run(args: argparse.Namespace, cfg: Config) -> int:
                     tushare_token=token,
                     replay_bundle=bundle,
                     reuse_raw=args.reuse_raw,
+                    refresh_empty_roe=refresh_empty_roe,
                 )
 
             if args.action == "probe":
