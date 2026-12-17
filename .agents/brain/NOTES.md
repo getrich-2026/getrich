@@ -47,17 +47,27 @@
 | **0（当前 E1）** | **停用账号即时拦截（`require_user` 实时活跃态校验）** | 已完成收口：`deps.py`/`auth.py`/`pool.py` 独立只读短连接查 `app.users.is_active`、查询超时与取消收尾保护、JWT `payload`/`exp` 严校验，离线全量（`gr-api` 1,512 passed）与宿主 PG 真库单槽池集成验收全通；前端接 `/v1/auth/refresh` 后再收紧 `JWT_EXPIRE_MINUTES` | 消除停用/封禁账号后最长 24 小时旧 token 逃逸窗口 |
 | **1（已完成）** | **外测埋点与队列统计基建（T10）** | 已完成收口（`066_telemetry_events.sql`）：新增 `app.users.is_internal`（`demo@getrich.io` 默认 `TRUE`）与 `app.product_events`（白名单 CHECK、匿名分享强制 `user_id IS NULL`）；接入 `POST /v1/telemetry/events`（`require_user`、`v1_diagnosis_only` 外层挂载）及服务端 `auth`/`diagnosis` 后台埋点（`scope="function"` 释放连接后再落库，严格排除幂等重放、`failed` 页、重复撤销与非主动预取/自动刷新）；提供 `gr-telemetry` CLI（独立注册漏斗 + 14/28 日广义复访/深度复用/再次提交队列，满窗/未满窗分列，默认排除内部账号与盘中未完结日）。离线全量（1,645 passed）、独立 `code-review` 修复复验及宿主 PG 18 隔离真库集成（`test_telemetry_pg_integration.py` 3/3 passed，含单槽池 `max_size=1` + `consistent_read`）全部通过 | 最容易漏掉但最关键：外测一开（T8），没埋点和干净分母就无法判断用户是否真的复用、在哪一步流失 |
 | **2（已完成）** | **持仓诊断快照软删（`DELETE /v1/diagnosis/snapshots/{id}`）** | 已完成收口（`067_diag_snapshot_soft_delete.sql`）：新增 `deleted_at` 与未删部分索引 `idx_snapshot_user_active`；同事务原子软删快照并联动撤销全部关联分享（本人重复删幂等返 200 首次 `deleted_at`，响应仅含 `snapshot_id`/`deleted_at`）；`FOR UPDATE` vs `FOR SHARE` 行锁与 `SerializationFailure` 映射保障删除与分享/重算并发一致；全读路径及公开分享双校验过滤已删快照，旧 `Idempotency-Key` 重放不复活（同键异体 409/同键同体 404）；保留 `diagnosis_run`、派生快照与 T10 `product_events`（联动撤销不计主动撤销）；已在 API 指南与 backlog 明确软删与隐私物理清除边界 | 现在能建、能看、能撤分享，也能清理误建历史记录；不扩大至回收站/批量删/物理清理 |
-| **3（年报空观察已完成；COS 备份待生产运维接入）** | **年报空观察缓存已完成收口**：`068_annual_roe_empty_observation.sql` 为无年报新股建立 14 天冷却记录表（仅阶段 A 只读过滤、阶段 B 同事务按 source 批量清理已到年报并幂等 UPSERT，不影响 054 发布保护，支持跨年自动探新期与 `--refresh-empty-roe` 强制绕过），离线测试与宿主 PG 18 隔离真库全生命周期集成均已通过。<br>**异地自动备份（生产运维配置任务，待实施验收）**：明确采用腾讯云官方 `coscli`（仓库内不自研 COS API、不引入腾讯云 SDK），复用云端仓外 `/srv/getrich/ops/run-backup.py` 扩展客户端加密、SHA-256 校验、上传核验、失败补传、幂等与飞书告警，COS 上传失败不破坏本地有效备份（方案见 [V2 发布切换指南 §6](../../docs/guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli) 与 [backlog.md §1](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich)）；**完成生产真实上传与 L3 还原验证前不标记为已完成** | 接入真实用户持仓数据后防丢库，同时稳住晨间日更耗时 |
+| **3（年报空观察已完成；COS 备份待生产运维接入）** | **新股年报空观察缓存 + COSCLI 异地备份** | **年报空观察缓存已完成收口**：`068_annual_roe_empty_observation.sql` 为无年报新股建立 14 天冷却记录表（仅阶段 A 只读过滤、阶段 B 同事务按 source 批量清理已到年报并幂等 UPSERT，不影响 054 发布保护，支持跨年自动探新期与 `--refresh-empty-roe` 强制绕过），离线测试与宿主 PG 18 隔离真库全生命周期集成均已通过。<br>**异地自动备份（生产运维配置任务，待实施验收）**：明确采用腾讯云官方 `coscli`（仓库内不自研 COS API、不引入腾讯云 SDK），复用云端仓外 `/srv/getrich/ops/run-backup.py` 扩展客户端加密、SHA-256 校验、上传核验、失败补传、幂等与飞书告警，COS 上传失败不破坏本地有效备份（方案见 [V2 发布切换指南 §6](../../docs/guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli) 与 [backlog.md §1](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich)）；**完成生产真实上传与 L3 还原验证前不标记为已完成** | 接入真实用户持仓数据后防丢库，同时稳住晨间日更耗时 |
 
-### 3. 外测跑稳后的下一阶段研发（P2，按业务扩张顺序）
+### 3. 运维与运营准备事项（外测前 / 外测期分阶段推进）
+
+以下事项以腾讯云控制台配置、云端仓外 `/srv/getrich/ops/` 调整及运营合规则备为主，未完成真实生产演练或书面确认前均保持待办状态：
+
+| 阶段 | 事项 | 核心动作与约束 | 详细参考 / 验收门禁 |
+| --- | --- | --- | --- |
+| **现在（立即可配）** | **基础监控与告警通道（阶段 1）** | 启用腾讯云免费 CVM 基础监控（CPU/内存/磁盘 75%/90%、带宽、Ping 不可达与数据中断事件）；建飞书 `GetRich 运维告警` 群并配双机器人（腾讯云用「自定义关键词」，GetRich 脚本用「签名校验」）；配置 P0 重大故障微信/短信通知；暂不自建监控平台、暂不买高频云拨测 | [V2 指南 §7](../../docs/guides/v2-release-cutover.md#7-监控告警分级与产品运营日报基线运维与运营规划)；实测模拟告警与恢复通知触达 |
+| **外测开放前（放真实用户前必做）** | **异地自动加密备份（COSCLI）** | 腾讯云开同地域多 AZ 私有桶（开版本控制 + 生命周期 + 无 `DeleteObject` 最小权限 CAM 子账号），仓外扩展 `/srv/getrich/ops/run-backup.py` 接官方 `coscli`（OpenSSL 流式加密、双 SHA-256、磁盘余量预检 `< 最近 dump × 2.5`、结果核验、幂等与失败补传、飞书告警、失败不毁本地备份） | [V2 指南 §6](../../docs/guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli)；完成真实上传、下载解密与 TimescaleDB L3 还原验证 |
+| **外测开放前** | **业务告警加固与外部心跳（阶段 2）** | 云端仓外为 `run-health.py` 补状态指纹去重（2～4h 冷却）与恢复通知，接入免费独立外部心跳（Dead Man's Switch，仅 `passed=true` 时 ping，兜底宕机/timer 停跑/业务故障）；核实 `run-v1-daily.py` 与 `run-backup.py` 飞书告警通路；HTTPS 上线后补低成本外部首页与证书有效期探测 | [V2 指南 §7.1–7.3](../../docs/guides/v2-release-cutover.md#71-监控分工与初始阈值)；演练去重、恢复与心跳超时告警 |
+| **外测开放前** | **T18 HTTPS 切流 + T5 合规留痕** | ICP 下号后切 `api.<domain>` HTTPS + `APP_ENV=prod`（关公网 `/docs`）、准备 30 日公安备案材料；前端接 `/v1/auth/refresh` 后收紧 `JWT_EXPIRE_MINUTES` 至 30～60 分钟；推进 T5（Tushare/RiceQuant 商用条款书面核实 + 用户隐私与数据清理边界说明） | [backlog.md §1](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich) |
+| **外测启动后（第一批用户进入）** | **产品运营日报与留存复盘（阶段 3）** | 建飞书 `GetRich 产品运营` 群，基于 `gr-telemetry` + `gr_tools.notify` 定时推送每日/每周运营汇总卡片（注册漏斗、首诊人数、14/28 日三口径复访率、系统运行摘要）；**严格复用 `gr-telemetry` 口径不另写 SQL**，卡片绝不包含用户真实持仓/联系方式等敏感明细 | [V2 指南 §7.2](../../docs/guides/v2-release-cutover.md#72-飞书双群四级通知与产品运营日报)；与 `gr-telemetry` CLI 输出 100% 一致 |
+
+### 4. 外测跑稳后的下一阶段研发（P2，按业务扩张顺序）
 
 | 顺序 | 模块与任务 | 关键缺口 | 启动前提 |
 | --- | --- | --- | --- |
 | **1** | **策略 / 选股模块后端收口（T14）** | 补 `admin_import.py` 缺失的 `import_jobs` / `import_job_errors` DDL；拆分 `POST /v1/signals/{code}/execute` 个人跟单与公共 `strategy_trades` 权限边界并统一枚举；`gr-picks` 接 `meta.symbol_map` 回填历史代码别名（[backlog.md §3.2](../../docs/plans/backlog.md#32-策略信号与选股模块gr-api--gr-picks)） | 准备重新对外开放策略/选股入口前必做 |
 | **2** | **回测引擎真库适配与撮合修复（T15）** | `PgBarLoader` 补齐 `trading_status`/公司行为/`oi`；修复 `api.py` 先撮合后处理公司行为、`_load_corp_actions()` 吞异常、`execution.py` 允许涨停价买入；补齐 Black-Litterman 量纲回归（[backlog.md §3.1](../../docs/plans/backlog.md#31-回测引擎与作业接口gr-backtest--gr-api)） | 作为内部研究底座或对外提供回测前必做 |
 | **3** | **诊断二期深度能力（T19 / C1-C2 / T12）** | 米筐 P6 `calibrated=true`、基准行业主动偏离（日权重口径）、调仓意图核对（`intent_effect_gap`）、用户记忆与大模型解读 | 前三项受外部商务/产品口径阻塞，等外测反馈明确后再排 |
-
-> **非开发但卡外测的提醒**：**T5（Tushare/RiceQuant 商业使用条款书面核实 + 隐私与删除边界）** 不涉及写代码，但在正式招募外部种子用户（T7/T8）前必须同步推进并留痕。
 
 ---
 
