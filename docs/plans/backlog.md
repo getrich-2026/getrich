@@ -12,7 +12,7 @@ V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`dia
 
 | 待跟进项 | 完成条件与验收门禁 |
 | --- | --- |
-| **接入续期后收紧 JWT 有效期** | 前端接通 `/v1/auth/refresh` 并验证令牌轮换、续期失败退出后，再将生产环境 `JWT_EXPIRE_MINUTES` 调整为 30～60 分钟。代码默认值仍为 `1440`。停用账号的实时校验按[发布指南](../guides/v2-release-cutover.md)验收。 |
+| **接入续期后收紧 JWT 有效期** | 前端已接通 `/v1/auth/refresh`，待联调验证令牌轮换与续期失败处理后，再将生产环境 `JWT_EXPIRE_MINUTES` 调整为 30～60 分钟。代码默认值仍为 `1440`。停用账号的实时校验按[发布指南](../guides/v2-release-cutover.md)验收。 |
 | **异地自动备份接入（腾讯云官方 COSCLI，生产运维配置）** | 米筐授权已确认到期自动续期；方案已明确为**生产运维配置任务**（仓库内不自研 COS API、不引入腾讯云 SDK）：在腾讯云侧完成开桶（同地域多 AZ、版本控制、生命周期、无 `DeleteObject` 最小权限 CAM 子账号），并在生产云服务器仓外 `/srv/getrich/ops/run-backup.py` 原有本地 `pg_dump` 验收流程后扩展 `coscli` 上传（含客户端加密、双 SHA-256 校验、远端结果检查、幂等跳过与失败补传、飞书失败告警，且上传失败不破坏本地有效备份，详见 [V2 发布切换指南 §6](../guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli)）。**验收门禁**：完成真实上传、远端核验、下载解密与一次 TimescaleDB L3 还原验证后方可关闭；此前持续定期人工拉回独立副本。 |
 | **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前联调期为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP `:8080`；境内域名 ICP 备案完成后，按 `api.<domain>` 签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
 | **混合监控告警与外测运营日报接入（运维/运营配置）** | 已定案混合方案（详见 [V2 发布切换指南 §7](../guides/v2-release-cutover.md#7-监控告警分级与产品运营日报基线运维与运营规划)）：分三阶段推进——① 现在：启用腾讯云 CVM 免费基础监控、Ping 不可达事件告警、建飞书运维群（腾讯云配自定义关键词机器人，GetRich 脚本配签名校验机器人）与 P0 微信/短信通道；② 外测前：在云端仓外补齐 `run-health.py` 状态指纹去重/恢复通知、独立免费外部心跳（Dead Man's Switch）、`run-backup.py` 磁盘绝对余量预检与飞书告警；③ 外测启动后：基于 `gr-telemetry` + `gr_tools.notify` 接入飞书产品运营群日报（复用 T10 口径，不另写 SQL、不含用户敏感明细）。**验收门禁**：完成对应阶段的真实触发、去重/恢复与心跳超时演练后方可关闭。 |
@@ -28,7 +28,7 @@ V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`dia
 | 未关闭问题 | 下一步与完成条件 |
 | --- | --- |
 | **米筐 P6 全区间校准（`calibrated=true`）待供应商约定** | 11,633 个模型日五表扫描已完成只读终验，但前日暴露 + 超额收益代理在历史个股日仍有未解残差（见历史归档 P6 记录）。须取得米筐关于暴露时点、复权与无风险利率的书面约定后再评定 `calibrated=true` 范围；在此之前全部保持 `calibrated=false`（`degraded / not_calibrated`）。 |
-| **主前端 `apps/web` 解冻与 V2 契约对齐** | `apps/web` 在 V1/V2.0 后端封版期间保持独立演进；合入发布前须补齐 `PortfolioDiagnosisPage.tsx` 对 `v4` 12 项风险指标、调仓对比、`InstrumentFactsBlock`、M11 画像/盲点、`GET /snapshots` 与 `DELETE /share/{token}` 的完整展示与交互，移除过时的“匿名模式”提示。 |
+| **诊断内测后续** | 内测专版已接入游客、搜索、V2 指标和调仓对比。下批处理独立登录/注册页、历史快照列表抽屉、软删 UI、公开分享页 `/share/:token` 及分享撤销交互。保留 `InstrumentFactsBlock` 展示待办。游客转正式账号与合并不在本批范围。 |
 | **基准行业主动偏离（批次 C1/C2）** | C0 补测确认 Tushare `index_weight` 仅月频（命中率 2.86%），米筐 `index_weights_ex` 属日度估算权重口径；待产品确认日权重口径与授权后再立项 C1/C2。 |
 | **调仓意图核对、权重建议与数据物理清理（二期）** | `DELETE /v1/diagnosis/snapshots/{id}` 历史快照软删除已完成（`067`）；该能力仅做历史记录软删与分享联动失效，**不等同于隐私数据彻底清除**（保留 `portfolio_snapshot` 行、`diagnosis_run` 缓存与 `app.product_events` 审计）。后续合规级用户隐私物理删除/匿名化清理、回收站/恢复/批量删除，以及 `intent_effect_gap` 调仓意图核对、用户记忆与行为画像、按风险偏好建议权重、可靠退市终值来源及历史任意交易日 PIT 诊断归入后续迭代。 |
 | **数据库维护边界** | TimescaleDB 受保护表的 `DROP` / `drop_chunks` / retention 策略、诊断只读专用 DB 角色与通用全量代际发布留待后续阶段单独设计审阅。 |

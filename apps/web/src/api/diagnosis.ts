@@ -1,39 +1,68 @@
-/* 持仓诊断 API。
- *
- * 请求与响应直接使用 Apifox 2.0.0 契约：
- *   POST /diagnosis/snapshots              plans[].holdings + intent
- *   GET  /diagnosis/snapshots/{id}/result  pending/running 时轮询至终端状态
- *   GET  /diagnosis/instruments/search     线上已部署的标的搜索
- *
- * baseURL 已包含部署前缀 /v1。Apifox 展示的 /api/v1 是文档路径，线上并不使用该前缀。
- * 仅网络错误或 5xx 降级浏览器 mock；401/403/409/422 等业务错误必须如实展示。
- */
-
 import axios from 'axios'
+import { diagnosisMock, rateLimitMessage } from './auth'
 import { http } from './client'
 import type {
   DiagnosisResult,
+  DiagnosisErrorResponse,
+  ReportResponse,
+  UserLevel,
   SnapshotAccepted,
   SnapshotProgress,
   SnapshotRequest,
   SymbolSuggestion,
 } from '@/types/diagnosis'
-import { mockDiagnosisSnapshot, mockSearchSymbols } from '@/mocks/diagnosisMock'
 
-const FORCE_MOCK = import.meta.env.VITE_DIAGNOSIS_MOCK === '1'
 const POLL_INTERVAL_MS = 1000
 const MAX_POLL_COUNT = 60
 
-let mockWarned = false
-function warnMockOnce() {
-  if (!mockWarned) {
-    console.warn('[diagnosis] 后端网络不可用或服务异常，已切换浏览器 mock')
-    mockWarned = true
+export function diagnosisError(error: unknown): DiagnosisErrorResponse | undefined {
+  const body = axios.isAxiosError<unknown>(error) ? error.response?.data : error
+  if (!body || typeof body !== 'object') return
+  const request_id = 'request_id' in body && typeof body.request_id === 'string' ? body.request_id : ''
+  const nested = 'error' in body ? body.error : body
+  if (!nested || typeof nested !== 'object' || !('message' in nested) || typeof nested.message !== 'string') return
+  if (!('code' in nested) && nested === body) return
+  const code = 'code' in nested ? String(nested.code) : 'request_failed'
+  return {
+    request_id,
+    error: {
+      code,
+      message: nested.message,
+      retryable: 'retryable' in nested ? nested.retryable === true : Number(code) >= 5000,
+      issues: 'issues' in nested && Array.isArray(nested.issues) ? nested.issues : [],
+    },
   }
 }
 
-function shouldFallbackToMock(error: unknown): boolean {
-  return axios.isAxiosError(error) && (!error.response || error.response.status >= 500)
+export function formatApiError(error: unknown): string {
+  if (axios.isAxiosError(error)) {
+    if (error.response?.status === 429) return rateLimitMessage(error.response.headers['retry-after'])
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') return '请求超时，请稍后重试'
+    if (!error.response) return '网络连接失败，请检查网络后重试'
+  }
+  const info = diagnosisError(error)?.error
+  if (info) {
+    const issue = info.issues?.[0]
+    return info.message + (issue ? `（${issue.path} ${issue.message}）` : '') + (info.retryable ? '，请稍后重试' : '')
+  }
+  if (axios.isAxiosError(error) && error.response) {
+    return `请求失败（HTTP ${error.response.status}），请稍后重试`
+  }
+  return error instanceof Error ? error.message : '请求失败，请稍后重试'
+}
+
+/** 仅用于请求去重。HTTP 内测环境可能没有 randomUUID。 */
+export function generateIdempotencyKey(): string {
+  const crypto = globalThis.crypto
+  if (crypto?.randomUUID) return crypto.randomUUID()
+  const bytes = new Uint8Array(16)
+  if (crypto?.getRandomValues) crypto.getRandomValues(bytes)
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  return Array.from(bytes, (v, i) =>
+    ([4, 6, 8, 10].includes(i) ? '-' : '') + v.toString(16).padStart(2, '0'),
+  ).join('')
 }
 
 function isProgress(
@@ -47,7 +76,7 @@ const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 /** 提交诊断请求。每次用户主动提交使用新的幂等键。 */
 export function postDiagnosisSnapshot(req: SnapshotRequest): Promise<SnapshotAccepted> {
   return http.post<SnapshotAccepted>('/diagnosis/snapshots', req, {
-    headers: { 'Idempotency-Key': globalThis.crypto.randomUUID() },
+    headers: { 'Idempotency-Key': generateIdempotencyKey() },
   })
 }
 
@@ -63,32 +92,35 @@ export async function getDiagnosisResult(snapshotId: string): Promise<DiagnosisR
   throw new Error('诊断仍在计算中，请稍后重新打开结果')
 }
 
-/** 一键诊断：提交 + 等待终态；仅服务不可用时整体降级 mock。 */
 export async function runDiagnosis(req: SnapshotRequest): Promise<DiagnosisResult> {
-  if (FORCE_MOCK) return mockDiagnosisSnapshot(req)
-  try {
-    const accepted = await postDiagnosisSnapshot(req)
-    return await getDiagnosisResult(accepted.snapshot_id)
-  } catch (error) {
-    if (!shouldFallbackToMock(error)) throw error
-    warnMockOnce()
-    return mockDiagnosisSnapshot(req)
+  if (import.meta.env.DEV && diagnosisMock) {
+    return (await import('@/mocks/diagnosisMock')).mockDiagnosisSnapshot(req)
   }
+  const accepted = await postDiagnosisSnapshot(req)
+  return getDiagnosisResult(accepted.snapshot_id)
 }
 
-/** 标的搜索：代码 / 简称；服务不可用时降级到内置快照池。 */
 export async function searchSymbols(keyword?: string): Promise<SymbolSuggestion[]> {
-  if (FORCE_MOCK) return mockSearchSymbols(keyword)
-  try {
-    const res = await http.get<{
-      items: Array<Omit<SymbolSuggestion, 'asset_type'>>
-    }>('/diagnosis/instruments/search', {
-      params: { q: keyword ?? '', limit: 20 },
-    })
-    return res.items.map((item) => ({ ...item, asset_type: 'stock' }))
-  } catch (error) {
-    if (!shouldFallbackToMock(error)) throw error
-    warnMockOnce()
-    return mockSearchSymbols(keyword)
+  if (import.meta.env.DEV && diagnosisMock) {
+    return (await import('@/mocks/diagnosisMock')).mockSearchSymbols(keyword)
   }
+  const res = await http.get<{ items: Array<Omit<SymbolSuggestion, 'asset_type'>> }>(
+    '/diagnosis/instruments/search', { params: { q: keyword ?? '', limit: 20 } },
+  )
+  return res.items.map((item) => ({ ...item, asset_type: 'stock' }))
+}
+
+export function getDiagnosisReport(snapshotId: string, userLevel: UserLevel = 'pro') {
+  return http.get<ReportResponse>(`/diagnosis/snapshots/${snapshotId}/report`, {
+    params: { user_level: userLevel },
+  })
+}
+
+const viewed = new Set<string>()
+
+export function recordReportView(result: DiagnosisResult) {
+  if (diagnosisMock || result.mock || viewed.has(result.snapshot_id)) return
+  if (result.run_status !== 'succeeded' && result.run_status !== 'partially_succeeded') return
+  viewed.add(result.snapshot_id)
+  void getDiagnosisReport(result.snapshot_id).catch(() => console.warn('Diagnosis report view failed'))
 }

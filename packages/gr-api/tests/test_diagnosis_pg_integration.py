@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
-from gr_api.deps import get_db, require_user
+from gr_api.deps import get_db, require_diagnosis_user
 from gr_api.errors import ApiError, Conflict
 from gr_api.routers import diagnosis as diag_router
 from gr_api.schemas.diagnosis import (
@@ -973,7 +973,7 @@ async def _assert_frozen_reads(conn, dsn, request, key, sid, result, version, mo
     app.state.settings = SimpleNamespace(web=SimpleNamespace(diagnosis_publications_enabled=True))
     app.include_router(diag_router.router, prefix="/v1")
     app.dependency_overrides[get_db] = get_conn
-    app.dependency_overrides[require_user] = user
+    app.dependency_overrides[require_diagnosis_user] = user
     monkeypatch.setattr(diag_router.pg_pool, "connection", connection)
     monkeypatch.setattr(svc, "get_active_spec_version", forbidden)
     monkeypatch.setattr(svc.presentation, "assemble", forbidden)
@@ -1226,7 +1226,7 @@ def _snapshot_client(dsn: str, owner: UUID, *, publications: bool = False) -> As
         return str(owner)
 
     app.dependency_overrides[get_db] = connection
-    app.dependency_overrides[require_user] = user
+    app.dependency_overrides[require_diagnosis_user] = user
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
@@ -1461,7 +1461,7 @@ async def test_active_user_single_slot(
     observations = []
 
     async def observe(cursor, query, *args, **kwargs):
-        if query == "SELECT is_active FROM app.users WHERE id = %(user_id)s":
+        if query == "SELECT is_active, is_guest FROM app.users WHERE id = %(user_id)s":
             probe = await cursor.connection.execute(
                 "SELECT current_setting('transaction_read_only') AS ro, "
                 "current_setting('statement_timeout') AS timeout"
@@ -1529,5 +1529,76 @@ async def test_active_user_single_slot(
                 await conn.execute("UPDATE app.users SET is_active = TRUE WHERE id = %s", (uid,))
             assert (await client.get(path, headers=headers)).status_code == 200
             assert len(observations) == 3
+    finally:
+        await pg_pool.close()
+
+
+async def test_guest_snapshot_and_report_events(
+    diagnosis_db: tuple[DictConnection, UUID, UUID], diagnosis_dsn: str, tmp_path: Path
+) -> None:
+    """真实游客在单槽池创建快照、幂等重放并查看报告，事件与快照归属一致。"""
+    from dataclasses import replace
+
+    from gr_api.config import load_api_settings
+    from gr_api.main import create_app
+    from gr_data.config import load_postgres
+    from gr_data.db import pg_pool
+    from gr_tools.config import Environment, load_environment
+    from psycopg.conninfo import conninfo_to_dict
+
+    db, _, _ = diagnosis_db
+    cfg = replace(
+        load_postgres(load_environment()),
+        database=conninfo_to_dict(diagnosis_dsn)["dbname"],
+        min_size=1,
+        max_size=1,
+    )
+    settings = load_api_settings(
+        Environment(
+            tmp_path,
+            {
+                "GETRICH_ALLOW_GUEST_AUTH": "true",
+                "GETRICH_V1_DIAGNOSIS_ONLY": "true",
+                "JWT_SECRET": uuid4().hex,
+            },
+        )
+    )
+    app = create_app(replace(settings, postgres=cfg))
+    assert not pg_pool.is_ready
+    await pg_pool.init(cfg)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            guest = await client.post("/v1/auth/guest")
+            assert guest.status_code == 200
+            session = guest.json()["data"]
+            uid = UUID(session["user"]["id"])
+            client.headers["Authorization"] = "Bearer " + session["access_token"]
+            path = "/v1/diagnosis/snapshots"
+            body = _request("p1", [HoldingItem(symbol=_SYMBOL_A, weight=Decimal(1))])
+            headers = {"Idempotency-Key": str(uuid4())}
+            payload = body.model_dump(mode="json", exclude_unset=True)
+            created = await client.post(path, json=payload, headers=headers)
+            assert created.status_code == 201
+            sid = UUID(created.json()["data"]["snapshot_id"])
+            repeated = await client.post(path, json=payload, headers=headers)
+            assert repeated.status_code == 200
+            assert UUID(repeated.json()["data"]["snapshot_id"]) == sid
+            for suffix in ("result", "report?user_level=pro"):
+                response = await client.get(f"{path}/{sid}/{suffix}")
+                assert response.status_code == 200
+                assert response.json()["data"]["run_status"] in ("succeeded", "partially_succeeded")
+            events = await db.execute(
+                """
+                SELECT e.event_name FROM app.product_events e
+                JOIN diag.portfolio_snapshot s ON s.snapshot_id = e.snapshot_id
+                WHERE e.user_id = %s AND s.user_id = e.user_id AND s.snapshot_id = %s
+                ORDER BY e.id
+                """,
+                (uid, sid),
+            )
+            assert [row["event_name"] for row in await events.fetchall()] == [
+                "diagnosis.snapshot_created",
+                "diagnosis.report_viewed",
+            ]
     finally:
         await pg_pool.close()

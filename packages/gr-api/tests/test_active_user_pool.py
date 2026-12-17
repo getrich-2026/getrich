@@ -24,7 +24,10 @@ def _connection() -> MagicMock:
     conn = MagicMock(closed=False, execute=AsyncMock(), commit=AsyncMock(), rollback=AsyncMock())
     conn.pgconn.transaction_status = TransactionStatus.IDLE
     conn.info = conn.pgconn
-    conn.cursor.return_value.__aenter__.return_value.fetchone.return_value = {"is_active": True}
+    conn.cursor.return_value.__aenter__.return_value.fetchone.return_value = {
+        "is_active": True,
+        "is_guest": False,
+    }
 
     async def close() -> None:
         conn.closed = True
@@ -52,7 +55,13 @@ async def slot(
 
 
 @pytest.mark.parametrize(
-    "row,active", [(None, False), ({"is_active": False}, False), ({"is_active": True}, True)]
+    "row,active",
+    [
+        (None, False),
+        ({"is_active": False, "is_guest": False}, False),
+        ({"is_active": True, "is_guest": False}, True),
+        ({"is_active": True, "is_guest": True}, True),
+    ],
 )
 async def test_lookup_transaction(slot, row, active: bool) -> None:
     pool, conn = slot
@@ -66,7 +75,7 @@ async def test_lookup_transaction(slot, row, active: bool) -> None:
         call("SET LOCAL statement_timeout = '3s'"),
     ]
     cur.execute.assert_awaited_once_with(
-        "SELECT is_active FROM app.users WHERE id = %(user_id)s", {"user_id": UID}
+        "SELECT is_active, is_guest FROM app.users WHERE id = %(user_id)s", {"user_id": UID}
     )
     assert pool.get_stats()["pool_available"] == 1
 
@@ -348,7 +357,9 @@ async def driver_slot(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(psycopg.AsyncConnection, "_exec_command", command)
     monkeypatch.setattr(psycopg.AsyncCursor, "_execute_gen", query)
     monkeypatch.setattr(
-        psycopg.AsyncCursor, "fetchone", AsyncMock(return_value={"is_active": True})
+        psycopg.AsyncCursor,
+        "fetchone",
+        AsyncMock(return_value={"is_active": True, "is_guest": False}),
     )
     monkeypatch.setattr(waiting, "wait_async", wait_io)
     pool: AsyncConnectionPool = AsyncConnectionPool(min_size=1, max_size=1, open=False)

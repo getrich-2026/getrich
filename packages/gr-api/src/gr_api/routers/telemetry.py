@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Response
-from gr_api.deps import get_db, request_id, require_user
+from gr_api.deps import get_db, request_id, require_diagnosis_user
 from gr_api.response import success
 from gr_api.schemas.diagnosis import ApiResponse
 from gr_api.schemas.telemetry import TelemetryBatchAccepted, TelemetryBatchRequest
@@ -31,7 +31,7 @@ router = APIRouter(prefix="/telemetry", tags=["telemetry"])
 async def ingest_events(
     body: TelemetryBatchRequest,
     response: Response,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_db),
     rid: str = Depends(request_id),
 ) -> dict[str, Any]:

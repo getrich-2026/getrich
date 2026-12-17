@@ -13,7 +13,7 @@
 - 数据与因子口径：[D-010](#d-010)、[D-011](#d-011)（含原 D-016）、[D-012](#d-012)、[D-013](#d-013)（含原 D-015）、[D-014](#d-014)、[D-023](#d-023)、[D-024](#d-024)、[D-025](#d-025)、[D-026](#d-026)、[D-027](#d-027)、[D-029](#d-029)、[D-030](#d-030)、[D-031](#d-031)。
 - 持仓诊断：[D-017](#d-017)、[D-018](#d-018)、[D-021](#d-021)、[D-022](#d-022)、[D-033](#d-033)。
 - 文档与材料边界：[D-019](#d-019)。
-- 安全边界：[D-020](#d-020)。
+- 安全边界：[D-020](#d-020)、[D-034](#d-034)。
 - 已并入：[D-015](#d-015) → D-013，[D-016](#d-016) → D-011。
 
 ## 架构与运行边界
@@ -357,6 +357,17 @@ A–E 显式区分 ready／unavailable／failed，报告与数值基于同一组
 `X-User-Id` 请求头任何人都能伪造，原先无论环境都被当作身份，JWT 无效或过期时也回退到它，填上他人或管理员的 UUID 即可读取持仓诊断、通过管理员校验。2026-10-21 改为由 `GETRICH_ALLOW_MOCK_AUTH` 显式开启、默认关闭，只允许 `APP_ENV=dev`，否则 API 拒绝启动；开启时启动日志打 WARNING。
 
 带了 Bearer token 但验证失败一律 401，可选登录的接口也不降级为匿名或请求头身份。不单靠 `APP_ENV` 门控，因为它默认 `dev`，部署漏配时仍会放行。非 dev 环境的默认 JWT 密钥拒绝与非空/非通配 CORS 启动检查已于 2026-11-12 随 Batch 1 落地（见 [D-022](#d-022)）。
+
+<a id="d-034"></a>
+
+### D-034 内测无感游客态权限闭合、28 日身份连续性与 T10 统计隔离
+
+2026-12-17 随小范围无登录内测（E1 批次 `guest-beta-auth-and-web-fix`，`069_guest_users.sql`）确立四项长期边界：
+
+1. **真实用户行 + 零破坏 T10 约束**：游客通过 `app.users.is_guest BOOLEAN NOT NULL DEFAULT FALSE` 落地（不写 `app.user_auth`，密码列存不可登录占位符且 `/login` 两条路径显式过滤 `is_guest = FALSE`），保持 `066_telemetry_events.sql` 原有外键与 `chk_product_events_user_scope` 约束不变。
+2. **默认拒绝、显式白名单放行与公测一键关闭**：既有 `require_user` 默认拒绝游客（返 `403`），自动保护订单、订阅、信号设置、回测作业与管理后台；仅 `/v1/diagnosis/*` 与 `/v1/telemetry/events` 通过显式 `require_diagnosis_user` 对活跃游客放行。公测关闭 `GETRICH_ALLOW_GUEST_AUTH=false`（默认值）后，新建游客返 `403`，存量游客 JWT 与刷新令牌立即返 `401`；启动配置禁止 `GETRICH_ALLOW_MOCK_AUTH` 与 `GETRICH_ALLOW_GUEST_AUTH` 共存。
+3. **28 日身份连续性、并发原子轮换与单实例限流边界**：游客 Refresh Token 有效期独立配置为 `GETRICH_GUEST_REFRESH_EXPIRE_DAYS=45`（覆盖 14/28 日队列观察窗，不改动正式用户默认 168h）；`POST /v1/auth/refresh` 改为单事务 `FOR UPDATE OF rt` 原子轮换，前端遇 `503`/超时/网络错严禁清空有效 `refresh_token` 或重建游客。`POST /v1/auth/guest` 内存滑动窗口限流（借库前拦截、满桶不淘汰未过期活跃记录）仅适用于单进程单实例内测，多实例扩容须迁 Redis（见 [D-005](#d-005)）。
+4. **T10 口径隔离与主动报告查看**：`build_telemetry_report` 与 `gr-telemetry report` 默认同时排除 `is_internal = TRUE` 与 `is_guest = TRUE`（内测传 `--include-guests` 纳入游客，`excluded_guest_users` 记为内部过滤后额外排除数），`diagnosis.share_viewed` 按 `share_owner` 联合过滤并保持 `user_id IS NULL`；前端仅在用户主动提交成功终态首次展示报告时按 `snapshotId` 去重调用一次 `GET /report`。
 
 ## 历史引用边界
 

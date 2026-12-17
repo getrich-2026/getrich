@@ -1,25 +1,58 @@
-"""认证路由：POST /v1/auth/login, POST /v1/auth/register, POST /v1/auth/refresh。"""
+"""认证路由：登录、注册、内测游客签发与令牌轮换。"""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import secrets
-from datetime import datetime, timezone as tz
+from collections.abc import Callable, Coroutine
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
 
 import bcrypt
-from fastapi import APIRouter, BackgroundTasks, Depends
+import psycopg
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
+from fastapi.routing import APIRoute
 from gr_api.auth import create_token
 from gr_api.config import ApiSettings, WebConfig
 from gr_api.deps import get_db, get_settings, request_id
-from gr_api.errors import BadRequest, Unauthorized
+from gr_api.errors import ApiError, BadRequest, Forbidden, TooManyRequests, Unauthorized
+from gr_api.rate_limit import resolve_client_ip
 from gr_api.response import success
 from gr_api.services import telemetry as telemetry_svc
 from gr_data.db import DictConnection
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, Field
 
 
-router = APIRouter(prefix="/auth", tags=["auth"])
+logger = logging.getLogger(__name__)
+
+
+class AuthRoute(APIRoute):
+    """在路由边界同时捕获依赖借还连接和事务执行阶段的数据库错误。"""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def wrapped(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except (PoolTimeout, psycopg.Error, TimeoutError) as exc:
+                logger.error(
+                    "auth route db error: path=%s error_type=%s",
+                    request.url.path,
+                    type(exc).__name__,
+                )
+                raise ApiError(
+                    "authentication service unavailable", http_status=503, code=5030
+                ) from exc
+
+        return wrapped
+
+
+router = APIRouter(prefix="/auth", tags=["auth"], route_class=AuthRoute)
 
 
 # ---------------------------------------------------------------------------
@@ -60,35 +93,42 @@ def _hash_password(password: str) -> str:
     ).decode("utf-8")
 
 
+async def _insert_refresh_token(
+    cur: psycopg.AsyncCursor[dict[str, Any]], user_id: str, expire_seconds: int
+) -> str:
+    """只存哈希，事务由调用方控制。"""
+    raw = secrets.token_hex(32)
+    await cur.execute(
+        """
+        INSERT INTO app.refresh_tokens (user_id, token_hash, expires_at)
+        VALUES (%(user_id)s, %(token_hash)s, NOW() + INTERVAL '1 second' * %(expire_seconds)s)
+        """,
+        {"user_id": user_id, "token_hash": _hash_token(raw), "expire_seconds": expire_seconds},
+    )
+    return raw
+
+
+async def _delete_user_refresh_tokens(
+    cur: psycopg.AsyncCursor[dict[str, Any]], user_id: str
+) -> None:
+    await cur.execute(
+        "DELETE FROM app.refresh_tokens WHERE user_id = %(user_id)s", {"user_id": user_id}
+    )
+
+
 async def create_refresh_token(user_id: str, db: DictConnection, web: WebConfig) -> str:
-    """Generate a random refresh token, store its hash, return the raw token."""
-    raw = secrets.token_hex(32)  # 64-char hex string
-    token_hash = _hash_token(raw)
-    expire_seconds = web.jwt_refresh_expire_hours * 3600
+    """为正式用户写入并提交刷新凭证。"""
     async with db.cursor() as cur:
-        await cur.execute(
-            """
-            INSERT INTO app.refresh_tokens (user_id, token_hash, expires_at)
-            VALUES (%(user_id)s, %(token_hash)s, NOW() + INTERVAL '1 second' * %(expire_seconds)s)
-            """,
-            {
-                "user_id": user_id,
-                "token_hash": token_hash,
-                "expire_seconds": expire_seconds,
-            },
-        )
-        await db.commit()
+        raw = await _insert_refresh_token(cur, user_id, web.jwt_refresh_expire_hours * 3600)
+    await db.commit()
     return raw
 
 
 async def revoke_refresh_tokens(user_id: str, db: DictConnection) -> None:
-    """Delete all refresh tokens for a user (used on logout / rotation / revoke)."""
+    """撤销该用户的全部刷新凭证并提交。"""
     async with db.cursor() as cur:
-        await cur.execute(
-            "DELETE FROM app.refresh_tokens WHERE user_id = %(user_id)s",
-            {"user_id": user_id},
-        )
-        await db.commit()
+        await _delete_user_refresh_tokens(cur, user_id)
+    await db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +153,7 @@ async def _authenticate_via_user_auth(db: DictConnection, email: str) -> dict | 
             WHERE ua.auth_type = 'email'
               AND ua.identifier = %(email)s
               AND ua.credential IS NOT NULL
-              AND u.is_active = TRUE
+              AND u.is_active = TRUE AND u.is_guest = FALSE
             """,
             {"email": email},
         )
@@ -126,7 +166,7 @@ async def _authenticate_via_users_fallback(db: DictConnection, email: str) -> di
         await cur.execute(
             "SELECT id, email, password, name FROM app.users"
             " WHERE email = %(email)s AND is_active = TRUE"
-            " AND password IS NOT NULL",
+            " AND is_guest = FALSE AND password IS NOT NULL",
             {"email": email},
         )
         return await cur.fetchone()
@@ -337,64 +377,98 @@ async def register(
     )
 
 
-# ---------------------------------------------------------------------------
-# POST /v1/auth/refresh
-# ---------------------------------------------------------------------------
+async def guard_guest_creation(
+    request: Request, settings: ApiSettings = Depends(get_settings)
+) -> None:
+    """先检查开关和配额，拒绝的请求不占用业务连接。"""
+    if not settings.web.allow_guest_auth:
+        raise Forbidden("guest access is disabled")
+    ip = resolve_client_ip(request, settings.web.trust_proxy_headers)
+    retry_after = request.app.state.guest_rate_limiter.check_and_record(ip)
+    if retry_after is not None:
+        raise TooManyRequests(
+            "guest rate limit exceeded", headers={"Retry-After": str(retry_after)}
+        )
+
+
+async def _issue_session(
+    cur: psycopg.AsyncCursor[dict[str, Any]],
+    web: WebConfig,
+    user_id: str,
+    name: str,
+    is_guest: bool,
+) -> dict[str, Any]:
+    """在当前事务内签发会话，游客凭证使用独立留存窗口。"""
+    seconds = (
+        web.guest_refresh_expire_days * 86400 if is_guest else web.jwt_refresh_expire_hours * 3600
+    )
+    token = create_token(
+        {"sub": user_id, "name": name, "is_guest": is_guest},
+        web.jwt_secret,
+        expires_in=web.jwt_expire_minutes * 60,
+    )
+    return {
+        "access_token": token,
+        "refresh_token": await _insert_refresh_token(cur, user_id, seconds),
+        "token_type": "bearer",
+        "user": {"id": user_id, "name": name, "is_guest": is_guest},
+    }
+
+
+@router.post("/guest", dependencies=[Depends(guard_guest_creation)])
+async def guest(
+    response: Response,
+    db: DictConnection = Depends(get_db, scope="function"),
+    rid: str = Depends(request_id),
+    settings: ApiSettings = Depends(get_settings),
+) -> dict[str, Any]:
+    """原子创建游客账号和凭证，无密码登录入口，不产生注册或登录事件。"""
+    uid = uuid4()
+    name = "内测访客"
+    async with db.transaction(), db.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO app.users (id, email, password, name, is_active, is_internal, is_guest)
+            VALUES (%(id)s, %(email)s, '!guest-login-disabled', %(name)s, TRUE, FALSE, TRUE)
+            """,
+            {"id": uid, "email": f"guest-{uid.hex}@guest.getrich.local", "name": name},
+        )
+        session = await _issue_session(cur, settings.web, str(uid), name, True)
+    response.headers["Cache-Control"] = "no-store"
+    return success(session, rid)
 
 
 @router.post("/refresh")
 async def refresh(
     body: RefreshRequest,
-    db: DictConnection = Depends(get_db),
+    response: Response,
+    db: DictConnection = Depends(get_db, scope="function"),
     rid: str = Depends(request_id),
     settings: ApiSettings = Depends(get_settings),
-):
-    """Exchange a valid refresh token for a new access token + rotated refresh token."""
-    token_hash = _hash_token(body.refresh_token)
-
-    async with db.cursor() as cur:
+) -> dict[str, Any]:
+    """锁住旧令牌并原子轮换，并发请求等待后只能看到已提交的状态。"""
+    async with db.transaction(), db.cursor() as cur:
         await cur.execute(
             """
-            SELECT rt.id AS rt_id, rt.expires_at,
-                   u.id AS user_id,
-                   COALESCE(u.display_name, u.name, '') AS name
+            SELECT rt.id AS rt_id, rt.expires_at, u.id AS user_id,
+                   COALESCE(u.display_name, u.name, '') AS name, u.is_active, u.is_guest
             FROM app.refresh_tokens rt
             JOIN app.users u ON u.id = rt.user_id
             WHERE rt.token_hash = %(token_hash)s
-              AND u.is_active = TRUE
+            FOR UPDATE OF rt
             """,
-            {"token_hash": token_hash},
+            {"token_hash": _hash_token(body.refresh_token)},
         )
         row = await cur.fetchone()
-
-    if row is None:
-        raise Unauthorized("invalid or expired refresh token")
-
-    # Check expiry
-    if row["expires_at"].replace(tzinfo=tz.utc) < datetime.now(tz.utc):
-        raise Unauthorized("refresh token expired")
-
-    user_id = str(row["user_id"])
-
-    # Token rotation: revoke all existing refresh tokens, then issue new pair
-    await revoke_refresh_tokens(user_id, db)
-
-    access_token = create_token(
-        {"sub": user_id, "name": row["name"]},
-        settings.web.jwt_secret,
-        expires_in=settings.web.jwt_expire_minutes * 60,
-    )
-    new_refresh_token = await create_refresh_token(user_id, db, settings.web)
-
-    return success(
-        {
-            "access_token": access_token,
-            "refresh_token": new_refresh_token,
-            "token_type": "bearer",
-            "user": {
-                "id": user_id,
-                "name": row["name"],
-            },
-        },
-        rid,
-    )
+        if (
+            row is None
+            or row["is_active"] is not True
+            or row["expires_at"] <= datetime.now(UTC)
+            or (row["is_guest"] and not settings.web.allow_guest_auth)
+        ):
+            raise Unauthorized("invalid or expired refresh token")
+        user_id = str(row["user_id"])
+        await _delete_user_refresh_tokens(cur, user_id)
+        session = await _issue_session(cur, settings.web, user_id, row["name"], row["is_guest"])
+    response.headers["Cache-Control"] = "no-store"
+    return success(session, rid)

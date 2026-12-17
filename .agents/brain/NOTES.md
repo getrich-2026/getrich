@@ -1,7 +1,7 @@
 # GetRich 当前状态
 
 读者：接续任务的 Claude／Codex／Antigravity；维护者也可用它快速定位当前状态。
-最后整理：**2026-12-16**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
+最后整理：**2026-12-17**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
 
 ## 开始任务
 
@@ -21,7 +21,7 @@
     3. **停用账号即时拦截加固（E1 批次 `auth-active-user-check`，已完成收口）**：已在 `deps.py`、`auth.py` 与 `pool.py` 完成独立只读短连接实时校验 `app.users.is_active`（含 `_QUERY_TIMEOUT=4s` 查询超时与 `_CLEANUP_TIMEOUT=5s` 取消收尾上限保护、受控 `503` 映射、Bearer/`sub` 与 JWT `payload`/`exp` 严校验、`require_user` 真子依赖改造；接受 `psycopg` 原生取消失败 `WARNING` 日志不作全局压制）；`gr-api` 全量离线（1,512 passed）、`ruff` / `basedpyright`（0 errors）与宿主 PG 18.6 真库单槽池集成用例（`test_active_user_single_slot` 覆盖 A06/A07/A11/A12）全部通过；前端接入 `/v1/auth/refresh` 后于环境层收紧 `JWT_EXPIRE_MINUTES`（见 [backlog.md](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich)）。
   - **V2.0 能力基线（子批 1～4 + 12-10～12-15 增量收口）**：
     - `057`～`065`（66 迁移）：12 项模型指标（含 L4、16 维风格暴露、模型相关性）、DS06～DS08 全市场自动封存回放 `pa12-universe-v2` 与三只全收益基准对照/Beta、调仓对比、M11 盲点与画像、完整终态冻结、私有 `/report` `InstrumentFactsBlock`、分享脱敏与 `DELETE /share/{token}` 幂等撤销、`GET /snapshots` 分页列表、`GET /instruments/search` 模糊搜索、`gr_tools.notify` 飞书告警、诊断计算复用提速、ETF/期货/期权接入修复及 `065` 期权 Greeks 精度扩展（详见 [D-033](DECISIONS.md#d-033)）。
-  - **下一步核心主线**：后端 V2.0 已就绪，当前主线转入主前端 `apps/web`「持仓诊断 V2 专版」收口上线（接入搜索/历史列表/ECharts 回放曲线/V2 图表与分享页、隐藏未开放模块、挂 ICP 页脚与免责声明）及备案后 HTTPS + `APP_ENV=prod` 切流。
+  - **下一步核心主线**：无感游客内测后端（`069_guest_users.sql`、`POST /v1/auth/guest`、最小权限闭合与 45 天续期原子轮换、`gr-telemetry --include-guests`）及主前端 `apps/web`「持仓诊断 V2 内测专版」阻塞项收口（单飞游客态、禁生产 Mock 降级、V2 金融指标口径与调仓对比修复、隐藏未开放模块与免责声明）已完成本地实现、离线/PG 18 隔离真库验收及双路独立只读审查收口（见 [D-034](DECISIONS.md#d-034)），待提交并推送内测；下一批再补历史列表/软删 UI、公开分享页路由 `/share/:token`、独立登录/注册页与备案后 HTTPS + `APP_ENV=prod` 切流。
 - **V1 历史基线归档（`v1.0.0` / `v1.0.1`）**：双仓保留不可变标签 `v1.0.0`（`getrich@944a192`、`getrich-design@7f57244`，`release/v1` 含 `v1.0.1`）；云端已完成向 V2.0 升级切流。
 - **本机数据库与服务边界**：本机 Docker PG 18.6 保留 `getrich`（63 迁移，68 GB）与 `getrich_v1`（57 迁移，68 GB）；V2 子批 1～4 的所有真库集成与压测/演练均在随机命名一次性隔离库完成并即时清理，未改动本机 `getrich` / `getrich_v1` 与云端准生产库（[D-032](DECISIONS.md#d-032)）。
 - **C0 调研结论（C1/C2 暂缓）**：沪市 `2026-10-01`～`2026-11-25` 共 35 个开市日（Tushare `index_weight` 命中率 1/35 ≈ 2.86%）；米筐 `index_weights_ex('000300.XSHG')` 日度更新且反映调样，属“估算日权重”口径，原件留存仓外 `/Volumes/myssd/data/getrich-validation/c0-index-weights-20261126/`，待产品确认口径后另定。
@@ -48,6 +48,7 @@
 | **1（已完成）** | **外测埋点与队列统计基建（T10）** | 已完成收口（`066_telemetry_events.sql`）：新增 `app.users.is_internal`（`demo@getrich.io` 默认 `TRUE`）与 `app.product_events`（白名单 CHECK、匿名分享强制 `user_id IS NULL`）；接入 `POST /v1/telemetry/events`（`require_user`、`v1_diagnosis_only` 外层挂载）及服务端 `auth`/`diagnosis` 后台埋点（`scope="function"` 释放连接后再落库，严格排除幂等重放、`failed` 页、重复撤销与非主动预取/自动刷新）；提供 `gr-telemetry` CLI（独立注册漏斗 + 14/28 日广义复访/深度复用/再次提交队列，满窗/未满窗分列，默认排除内部账号与盘中未完结日）。离线全量（1,645 passed）、独立 `code-review` 修复复验及宿主 PG 18 隔离真库集成（`test_telemetry_pg_integration.py` 3/3 passed，含单槽池 `max_size=1` + `consistent_read`）全部通过 | 最容易漏掉但最关键：外测一开（T8），没埋点和干净分母就无法判断用户是否真的复用、在哪一步流失 |
 | **2（已完成）** | **持仓诊断快照软删（`DELETE /v1/diagnosis/snapshots/{id}`）** | 已完成收口（`067_diag_snapshot_soft_delete.sql`）：新增 `deleted_at` 与未删部分索引 `idx_snapshot_user_active`；同事务原子软删快照并联动撤销全部关联分享（本人重复删幂等返 200 首次 `deleted_at`，响应仅含 `snapshot_id`/`deleted_at`）；`FOR UPDATE` vs `FOR SHARE` 行锁与 `SerializationFailure` 映射保障删除与分享/重算并发一致；全读路径及公开分享双校验过滤已删快照，旧 `Idempotency-Key` 重放不复活（同键异体 409/同键同体 404）；保留 `diagnosis_run`、派生快照与 T10 `product_events`（联动撤销不计主动撤销）；已在 API 指南与 backlog 明确软删与隐私物理清除边界 | 现在能建、能看、能撤分享，也能清理误建历史记录；不扩大至回收站/批量删/物理清理 |
 | **3（年报空观察已完成；COS 备份待生产运维接入）** | **新股年报空观察缓存 + COSCLI 异地备份** | **年报空观察缓存已完成收口**：`068_annual_roe_empty_observation.sql` 为无年报新股建立 14 天冷却记录表（仅阶段 A 只读过滤、阶段 B 同事务按 source 批量清理已到年报并幂等 UPSERT，不影响 054 发布保护，支持跨年自动探新期与 `--refresh-empty-roe` 强制绕过），离线测试与宿主 PG 18 隔离真库全生命周期集成均已通过。<br>**异地自动备份（生产运维配置任务，待实施验收）**：明确采用腾讯云官方 `coscli`（仓库内不自研 COS API、不引入腾讯云 SDK），复用云端仓外 `/srv/getrich/ops/run-backup.py` 扩展客户端加密、SHA-256 校验、上传核验、失败补传、幂等与飞书告警，COS 上传失败不破坏本地有效备份（方案见 [V2 发布切换指南 §6](../../docs/guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli) 与 [backlog.md §1](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich)）；**完成生产真实上传与 L3 还原验证前不标记为已完成** | 接入真实用户持仓数据后防丢库，同时稳住晨间日更耗时 |
+| **4（已完成）** | **首批无登录内测游客态（方案 A）+ 前端 V2 阻塞修复（E1 `guest-beta-auth-and-web-fix`）** | `069_guest_users.sql`（`app.users.is_guest`）+ `POST /v1/auth/guest`（借库前开关与单进程滑动窗口限流、45 天刷新有效期）+ `POST /v1/auth/refresh` 单事务 `FOR UPDATE` 原子轮换 + `require_user` 默认拒绝游客（403）/`require_diagnosis_user` 显式放行诊断与埋点 + `gr-telemetry --include-guests`；前端接入单飞游客态、禁生产 Mock 降级与静态打包、修 `risk_contribution_ratio`/`style_exposure`/`historical` 相关性/`L4`/`profile`/`blindspots`/调仓 `comparison`/回放异常披露、裁剪为诊断专版。全仓离线（4,956 passed）、前端 `lint`+`build`、PG 18 隔离真库 15/15 及前后端双路独立 `code-review` 全部通过；独立登录页/历史抽屉/软删 UI/`/share/:token` 留待下一批（[D-034](DECISIONS.md#d-034)） | 零注册门槛跑通首批小范围 V2 真库内测，同时保持 28 日留存连续性与公测一键切换 |
 
 ### 3. 运维与运营准备事项（外测前 / 外测期分阶段推进）
 

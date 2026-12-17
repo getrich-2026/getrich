@@ -4,10 +4,12 @@
  * 回放、市值/PB 等可选扩展，用于验证页面两种契约形状都能渲染。
  */
 
+import { generateIdempotencyKey } from '@/api/diagnosis'
 import type { Diagnosis } from '@/types/portfolio'
 import { mockDiagnose, mockUniverseSearch } from './portfolioEngine'
 import type {
   CalculationHolding,
+  ComparisonSection,
   DiagnosisResult,
   ExposureMetrics,
   HighCorrelationPair,
@@ -384,7 +386,7 @@ export function mockDiagnosisSnapshot(req: SnapshotRequest): DiagnosisResult {
   }))
   const intent = req.intent ?? (plans.length > 1 ? 'multi_portfolio' : 'single_portfolio')
   return {
-    snapshot_id: globalThis.crypto.randomUUID(),
+    snapshot_id: generateIdempotencyKey(),
     schema_version: 'diagnosis.v1',
     spec_version: MOCK_SPEC_VERSION,
     as_of_date: firstEngine.meta.window.end,
@@ -397,7 +399,7 @@ export function mockDiagnosisSnapshot(req: SnapshotRequest): DiagnosisResult {
     requested_cov_methods: ['historical'],
     run_status: 'partially_succeeded',
     plans,
-    comparison: unavailableSection('feature_not_available', '离线 mock 不计算方案间差异'),
+    comparison: unavailableSection<ComparisonSection>('feature_not_available', '离线 mock 不计算方案间差异'),
     disclosures: ['本报告基于 2026-07-29 的本地静态快照计算。', '本报告不代表用户真实收益。'],
     data_quality: { plans: qualityPlans, forced_disclosures: ['本报告不代表用户真实收益。'] },
     options: buildOptions(firstEngine),

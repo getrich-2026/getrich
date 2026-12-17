@@ -8,9 +8,16 @@ import { drawdownFromReplay } from '@/types/diagnosis'
 
 echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 
-/* 组合买入并持有回放：组合净值 + 回撤子图（v1.1.0：无基准线，基准对比靠标量指标） */
-export default function PortfolioEquityChart({ replay }: {
+const causes = {
+  execution_undetermined: '无法确认交易能否执行',
+  delisted_no_terminal_value: '标的退市且缺少终值',
+  valuation_unreliable: '后续估值不可靠',
+}
+
+/** 组合买入并持有回放。预留现金只读取后端未成交明细。 */
+export default function PortfolioEquityChart({ replay, nameOf }: {
   replay: ReplaySeries
+  nameOf: (id: number) => string
 }) {
   const chartRef = useRef<HTMLDivElement>(null)
 
@@ -102,13 +109,32 @@ export default function PortfolioEquityChart({ replay }: {
       ],
     }, true)
 
-    const handleResize = () => chart.resize()
-    window.addEventListener('resize', handleResize)
+    const observer = new ResizeObserver(() => chart.resize())
+    observer.observe(chartRef.current)
     return () => {
-      window.removeEventListener('resize', handleResize)
+      observer.disconnect()
       chart.dispose()
     }
   }, [replay])
 
-  return <div ref={chartRef} style={{ width: '100%', height: 340 }} />
+  return (
+    <div className="my-4 text-xs leading-6">
+      <h4 className="font-semibold">买入并持有回放</h4>
+      {replay.truncated_at && (
+        <p className="text-amber-800">
+          回放已截断，最后可靠净值日为 {replay.truncated_at}。
+          {replay.termination_reason && causes[replay.termination_reason]}
+        </p>
+      )}
+      {replay.unexecuted.map(item => (
+        <p key={item.instrument_id}>
+          {nameOf(item.instrument_id)} 因{item.reason === 'suspended_at_open' ? '开盘停牌' : '开盘涨停'}
+          未买入，已等待 {item.waiting_days} 天，预留现金占期末总资产 {(item.amount_share * 100).toFixed(2)}%。
+        </p>
+      ))}
+      {replay.nav.length > 0 && replay.nav.length === replay.dates.length
+        ? <div ref={chartRef} style={{ width: '100%', height: 340 }} />
+        : <p className="py-4 text-center">暂无可展示的净值数据</p>}
+    </div>
+  )
 }

@@ -4,7 +4,7 @@
 
     GETRICH_TEST_PG=1 uv run pytest packages/gr-api/tests/test_telemetry_pg_integration.py -v
 
-每次运行创建独立随机库并应用全部 PG 迁移（含 066），结束自动强制删库，
+每次运行创建独立随机库并应用全部 PG 迁移（含 069），结束自动强制删库，
 绝不改动本机 ``getrich`` / ``getrich_v1`` 工作库。
 """
 
@@ -59,7 +59,7 @@ pytestmark = [
 
 @pytest.fixture
 def isolated_pg() -> Iterator[PostgresConfig]:
-    """创建一次性随机隔离库并执行全量 PG 迁移（含 066），退出时彻底清理。"""
+    """创建一次性随机隔离库并执行全量 PG 迁移（含 069），退出时彻底清理。"""
     base_cfg = load_postgres(load_environment())
     db_name = f"getrich_telemetry_test_{uuid4().hex}"
     admin_dsn = make_pg_dsn(base_cfg)
@@ -91,17 +91,48 @@ async def _insert_user(
     email: str,
     created_at: datetime,
     is_internal: bool = False,
+    is_guest: bool = False,
 ) -> UUID:
     uid = uuid4()
     async with conn.cursor() as cur:
         await cur.execute(
             """
-            INSERT INTO app.users (id, email, password, name, is_active, is_internal, created_at)
-            VALUES (%s, %s, 'x', %s, TRUE, %s, %s)
+            INSERT INTO app.users (
+                id, email, password, name, is_active, is_internal, is_guest, created_at
+            )
+            VALUES (%s, %s, 'x', %s, TRUE, %s, %s, %s)
             """,
-            (uid, email, email.split("@")[0], is_internal, created_at),
+            (uid, email, email.split("@")[0], is_internal, is_guest, created_at),
         )
     return uid
+
+
+async def _insert_snapshot(conn: DictConnection, user_id: UUID) -> UUID:
+    snapshot_id = uuid4()
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO diag.portfolio_snapshot (
+                snapshot_id, user_id, request_hash, resolved_intent,
+                resolved_as_of_date, resolved_spec_version, requested_payload,
+                data_fingerprint, resolved_options
+            )
+            VALUES (
+                %s, %s, %s, 'single_portfolio', DATE '2026-11-01',
+                (SELECT spec_version FROM diag.spec_version WHERE is_active LIMIT 1),
+                '{}'::jsonb,
+                (
+                    SELECT data_version_id
+                    FROM diag.data_version
+                    ORDER BY snapshot_at DESC
+                    LIMIT 1
+                ),
+                '{}'::jsonb
+            )
+            """,
+            (snapshot_id, user_id, f"hash-{snapshot_id.hex}"),
+        )
+    return snapshot_id
 
 
 async def _insert_event(
@@ -462,30 +493,7 @@ async def test_telemetry_report_funnel_and_three_retention_metrics(
             created_at=datetime(2026, 11, 1, 8, 0, tzinfo=SH),
             is_internal=True,
         )
-        int_snap = uuid4()
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                INSERT INTO diag.portfolio_snapshot (
-                    snapshot_id, user_id, request_hash, resolved_intent,
-                    resolved_as_of_date, resolved_spec_version, requested_payload,
-                    data_fingerprint, resolved_options
-                )
-                VALUES (
-                    %s, %s, %s, 'single_portfolio', DATE '2026-11-01',
-                    (SELECT spec_version FROM diag.spec_version WHERE is_active LIMIT 1),
-                    '{}'::jsonb,
-                    (
-                        SELECT data_version_id
-                        FROM diag.data_version
-                        ORDER BY snapshot_at DESC
-                        LIMIT 1
-                    ),
-                    '{}'::jsonb
-                )
-                """,
-                (int_snap, u_int, f"int-hash-{int_snap.hex}"),
-            )
+        int_snap = await _insert_snapshot(conn, u_int)
         await _insert_event(
             conn,
             event_name="diagnosis.snapshot_created",
@@ -650,7 +658,7 @@ def test_single_slot_pool_end_to_end_background_telemetry(
         )
         assert logged.status_code == 200
 
-        # 3. 前端埋点上报 -> 写入 client 事件（先过单槽 require_user，再过 get_db）
+        # 3. 前端埋点上报 -> 写入 client 事件（先过单槽 require_diagnosis_user，再过 get_db）
         ing = client.post(
             "/v1/telemetry/events",
             json={
@@ -714,3 +722,98 @@ def test_single_slot_pool_end_to_end_background_telemetry(
     assert rows[5]["properties"]["error_code"] == "validation_error"
     # 确认全局连接池在 TestClient 退出后已干净关闭
     assert pg_pool._pool is None
+
+
+@pytest.mark.anyio
+async def test_internal_and_guest_filter_matrix(isolated_pg: PostgresConfig) -> None:
+    """四类账号各有独立原因和不同分享次数，避免相同人数掩盖错选账号。"""
+    async with await open_cli_connection(isolated_pg) as conn:
+        # 将迁移内置账号移出样本日期和内部账号计数，仅影响本用例的隔离库。
+        await conn.execute(
+            """UPDATE app.users SET is_internal = FALSE, created_at = '2026-10-01 00:00:00+08'
+               WHERE email = 'demo@getrich.io'"""
+        )
+        day_zero = datetime(2026, 11, 1, 9, tzinfo=SH)
+        day_one = datetime(2026, 11, 2, 9, tzinfo=SH)
+        accounts = [
+            ("regular", False, False),
+            ("internal", True, False),
+            ("guest", False, True),
+            ("both", True, True),
+        ]
+        for count, (label, internal, guest) in enumerate(accounts, start=1):
+            uid = await _insert_user(
+                conn,
+                email=f"{label}@example.org",
+                created_at=day_zero,
+                is_internal=internal,
+                is_guest=guest,
+            )
+            snapshot_id = await _insert_snapshot(conn, uid)
+            for event, source, properties in (
+                ("entry_viewed", "client", {}),
+                ("input_started", "client", {}),
+                ("submit_abandoned", "client", {"abandon_reason": label}),
+                ("snapshot_failed", "server", {"error_code": label}),
+                ("snapshot_created", "server", {}),
+            ):
+                await _insert_event(
+                    conn,
+                    event_name=f"diagnosis.{event}",
+                    source=source,
+                    user_id=uid,
+                    occurred_at=day_zero,
+                    properties=properties,
+                )
+            for _ in range(count):
+                await _insert_event(
+                    conn,
+                    event_name="diagnosis.share_viewed",
+                    source="server",
+                    user_id=None,
+                    occurred_at=day_one,
+                    snapshot_id=snapshot_id,
+                )
+        # 快照归属缺失时仍统计匿名动作。
+        await _insert_event(
+            conn,
+            event_name="diagnosis.share_viewed",
+            source="server",
+            user_id=None,
+            occurred_at=day_one,
+            snapshot_id=uuid4(),
+        )
+
+        for internal, guests, labels, excluded_internal, excluded_guests, shares in (
+            (False, False, {"regular"}, 2, 1, 2),
+            (False, True, {"regular", "guest"}, 2, 0, 5),
+            (True, False, {"regular", "internal"}, 0, 2, 4),
+            (True, True, {"regular", "internal", "guest", "both"}, 0, 0, 11),
+        ):
+            report = await build_telemetry_report(
+                conn,
+                start_date=day_zero.date(),
+                end_date=date(2026, 11, 30),
+                as_of_date=date(2026, 12, 1),
+                include_internal=internal,
+                include_guests=guests,
+            )
+            assert report.include_internal is internal
+            assert report.include_guests is guests
+            assert report.excluded_internal_users == excluded_internal
+            assert report.excluded_guest_users == excluded_guests
+            funnel = report.registration_funnel
+            assert funnel.registered_users == len(labels)
+            assert funnel.entry_viewed_users == funnel.input_started_users == len(labels)
+            assert funnel.first_diagnosis_succeeded_users == len(labels)
+            assert {r.reason for r in funnel.snapshot_failed_reasons} == labels
+            assert {r.reason for r in funnel.submit_abandoned_reasons} == labels
+            actions = {a.event_name: a for a in report.action_counts}
+            assert actions["diagnosis.snapshot_created"].event_count == len(labels)
+            assert actions["diagnosis.share_viewed"].event_count == shares
+            assert actions["diagnosis.share_viewed"].user_count == 0
+            overall = report.retention_overall
+            assert overall.cohort_users == len(labels)
+            for window in (overall.d14, overall.d28):
+                assert window.broad_revisit.denominator == len(labels)
+                assert window.broad_revisit.retained_users == 0

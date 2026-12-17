@@ -1,14 +1,14 @@
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Bell, TrendingUp, BookOpen } from 'lucide-react'
+import { Bell, TrendingUp, BookOpen, PieChart } from 'lucide-react'
 
 const items = [
   { icon: Bell, label: '信号', path: '/market' },
   { icon: TrendingUp, label: '策略', path: '/strategies' },
   { icon: BookOpen, label: '知识库', path: '/knowledge' },
-  { icon: BookOpen, label: '持仓诊断', path: '/portfolio-diagnosis' },
+  { icon: PieChart, label: '持仓诊断', path: '/portfolio-diagnosis' },
 ]
 
-export default function SideNav() {
+export default function SideNav({ diagnosisOnly }: { diagnosisOnly: boolean }) {
   const location = useLocation()
   const navigate = useNavigate()
 
@@ -22,18 +22,18 @@ export default function SideNav() {
       }}
     >
       {/* Logo */}
-      <div
+      <button aria-label="返回首页"
         className="w-8 h-8 rounded-lg flex items-center justify-center mb-8 cursor-pointer"
         style={{ background: 'var(--gr-text)' }}
-        onClick={() => navigate('/market')}
+        onClick={() => navigate(diagnosisOnly ? '/portfolio-diagnosis' : '/market')}
       >
         <TrendingUp size={18} style={{ color: '#fff' }} />
-      </div>
+      </button>
 
       {/* Nav items */}
       <div className="flex flex-col gap-1 flex-1">
-        {items.map((item) => {
-          const active = location.pathname.startsWith(item.path)
+        {items.filter(item => !diagnosisOnly || item.path === '/portfolio-diagnosis').map((item) => {
+          const active = diagnosisOnly || location.pathname.startsWith(item.path)
           const Icon = item.icon
           return (
             <button
@@ -58,13 +58,12 @@ export default function SideNav() {
         })}
       </div>
 
-      {/* User avatar placeholder */}
-      <div
+      {!diagnosisOnly && <div
         className="w-8 h-8 rounded-full flex items-center justify-center"
         style={{ background: 'var(--gr-bg)' }}
       >
         <span className="text-xs font-medium" style={{ color: 'var(--gr-text-secondary)' }}>U</span>
-      </div>
+      </div>}
     </nav>
   )
 }

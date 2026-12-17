@@ -21,7 +21,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request,
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
-from gr_api.deps import get_db, page_dep, request_id, require_user
+from gr_api.deps import get_db, page_dep, request_id, require_diagnosis_user
 from gr_api.errors import ApiError
 from gr_api.logging_middleware import get_current_request_id
 from gr_api.pagination import PageParams
@@ -192,7 +192,7 @@ def _idempotency_key(raw: str | None) -> str | None:
 @router.get("/snapshots", response_model=ApiResponse[SnapshotListResponse])
 async def list_snapshots(
     response: Response,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     page: PageParams = Depends(page_dep),
     db: DictConnection = Depends(get_db),
     rid: str = Depends(request_id),
@@ -206,7 +206,7 @@ async def list_snapshots(
 async def delete_snapshot(
     snapshot_id: UUID,
     response: Response,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_db, scope="function"),
     rid: str = Depends(request_id),
 ) -> dict[str, Any]:
@@ -220,7 +220,7 @@ async def delete_snapshot(
 
 @router.post(
     "/snapshots",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[SnapshotAccepted],
     responses={
         201: {"model": ApiResponse[SnapshotAccepted]},
@@ -232,7 +232,7 @@ async def create_snapshot(
     response: Response,
     background_tasks: BackgroundTasks,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
@@ -282,7 +282,7 @@ async def create_snapshot(
 
 @router.post(
     "/snapshots/{snapshot_id}/recompute",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[SnapshotAccepted],
     responses={
         201: {"model": ApiResponse[SnapshotAccepted]},
@@ -295,7 +295,7 @@ async def recompute_snapshot(
     response: Response,
     background_tasks: BackgroundTasks,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
@@ -331,14 +331,14 @@ async def recompute_snapshot(
 
 @router.get(
     "/snapshots/{snapshot_id}/result",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[DiagnosisResult | SnapshotProgress],
     responses={202: {"model": ApiResponse[SnapshotProgress]}},
 )
 async def get_result(
     snapshot_id: UUID,
     response: Response,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
@@ -355,7 +355,7 @@ async def get_result(
 
 @router.get(
     "/snapshots/{snapshot_id}/report",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[ReportResponse | SnapshotProgress],
     responses={202: {"model": ApiResponse[SnapshotProgress]}},
 )
@@ -366,7 +366,7 @@ async def get_report(
     background_tasks: BackgroundTasks,
     user_level: str | None = Query(default=None, pattern=r"^(retail|pro)$"),
     detail: str | None = Query(default=None, pattern=r"^holdings$"),
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
@@ -396,14 +396,14 @@ async def get_report(
 
 @router.get(
     "/snapshots/{snapshot_id}/data-quality",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[DataQualityResponse | SnapshotProgress],
     responses={202: {"model": ApiResponse[SnapshotProgress]}},
 )
 async def get_data_quality(
     snapshot_id: UUID,
     response: Response,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
@@ -451,7 +451,7 @@ def _stream_sections(snapshot_id: UUID, result: dict, request: Request) -> Async
 
 @router.get(
     "/snapshots/{snapshot_id}/stream",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_class=Response,
     responses={
         200: {
@@ -472,7 +472,7 @@ def _stream_sections(snapshot_id: UUID, result: dict, request: Request) -> Async
 async def stream_snapshot(
     snapshot_id: UUID,
     request: Request,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     rid: str = Depends(request_id),
 ) -> Response:
     """同步期的终态订阅仅发送 meta 与完整的 complete 两帧。
@@ -514,7 +514,7 @@ async def stream_snapshot(
 
 @router.get(
     "/spec-versions",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[SpecVersionList],
 )
 async def list_spec_versions(
@@ -530,7 +530,7 @@ async def list_spec_versions(
 
 @router.get(
     "/spec-versions/current",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[SpecVersionInfo],
 )
 async def get_current_spec_version(
@@ -551,14 +551,14 @@ async def get_current_spec_version(
 
 @router.post(
     "/snapshots/{snapshot_id}/share",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     status_code=201,
     response_model=ApiResponse[ShareTokenCreated],
 )
 async def create_share(
     snapshot_id: UUID,
     background_tasks: BackgroundTasks,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_diagnosis_db, scope="function"),
     rid: str = Depends(request_id),
 ):
@@ -613,7 +613,7 @@ async def revoke_share(
     token: str,
     response: Response,
     background_tasks: BackgroundTasks,
-    user_id: str = Depends(require_user),
+    user_id: str = Depends(require_diagnosis_user),
     db: DictConnection = Depends(get_db, scope="function"),
     rid: str = Depends(request_id),
 ) -> dict[str, Any]:
@@ -637,7 +637,7 @@ async def revoke_share(
 
 @router.get(
     "/options",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[PublishedOptionsResponse],
 )
 async def get_options(
@@ -676,7 +676,7 @@ async def get_options(
 
 @router.get(
     "/instruments/search",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(require_diagnosis_user)],
     response_model=ApiResponse[InstrumentSearchResponse],
 )
 async def search_instruments(

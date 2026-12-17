@@ -6,6 +6,15 @@
 
 ---
 
+## V2.0 封版后的游客内测切换
+
+下文第 1～5 节的 66 条迁移对应历史封版。使用当前代码时，先备份并以 `uv run gr-db migrate --target pg --dry-run` 核对待执行项，再按既有维护窗口流程执行 `uv run gr-db migrate --target pg`。核对迁移账本达到 70 条且最新为 `069_guest_users.sql`，再切换 API 与报表。即使关闭游客开关，账号查询仍需新列。
+
+1. 内测使用 `GETRICH_ALLOW_GUEST_AUTH=true`、`GETRICH_ALLOW_MOCK_AUTH=false`、`GETRICH_V1_DIAGNOSIS_ONLY=true`，保留 `/v1/telemetry/events`。前端以 `VITE_AUTH_MODE=guest`、`VITE_DIAGNOSIS_ONLY=true` 构建，默认同源 `/v1`。内测统计使用 `gr-telemetry report --days 30 --include-guests`。
+2. 单实例只运行一个 API 进程。内存限流重启清空，`GETRICH_GUEST_RATE_LIMIT_PER_HOUR=10` 按 IP 滑动计数，`GETRICH_GUEST_REFRESH_EXPIRE_DAYS=45` 覆盖复访窗口。扩为多进程或多实例前须迁至 Redis 原子限流。
+3. 推荐 `GETRICH_TRUST_PROXY_HEADERS=false`，应用仅读 ASGI 客户端地址。仅本机可信反代可用 Uvicorn `--proxy-headers --forwarded-allow-ips=127.0.0.1` 在 ASGI 层还原地址。若应用自行解析，使用 `--no-proxy-headers` 并显式设置 `GETRICH_TRUST_PROXY_HEADERS=true`，封锁直连且由可信反代覆盖两个头。依次验证 `X-Real-IP`、`X-Forwarded-For` 首段，再回退客户端地址。跨域核对 `Retry-After` 与 `X-Request-Id` 可读。
+4. 公测切换前确认已有正式登录入口。后端关闭 `GETRICH_ALLOW_GUEST_AUTH` 并重启，前端以 `VITE_AUTH_MODE=login` 重构建。验证新建游客 403、存量游客访问与续期 401、正式用户权限不变。报表移除 `--include-guests` 即排除历史游客。无需删除账号或回退迁移。
+
 ## 1. 升级前红线预检与全库备份
 
 在云端生产库应用 V2 迁移前，逐项核实以下前置条件（任一项不满足立即停止）：
@@ -318,7 +327,7 @@ flowchart LR
   - **P1 严重**（备份或 COS 上传失败、诊断数据发布失败、磁盘告警）：飞书即时，必要时叠加短信；
   - **P2 预警**（上游数据延迟、资源偏高、配额不足）：飞书首次提醒 + 冷却合并；
   - **INFO 信息**（产品运营日报 / 每日健康摘要）：飞书每日一次。
-- **运营日报口径铁律**：必须直接消费 `gr-telemetry` 输出（保持排除 `is_internal=TRUE`、幂等重放、`failed` 页与盘中未完结日的统一 T10 口径），**禁止在仓外运维脚本另写统计 SQL**；卡片仅输出聚合汇总，严禁包含用户真实持仓、邮箱、手机号等敏感信息。
+- **运营日报口径铁律**：必须直接消费 `gr-telemetry` 输出（默认排除 `is_internal=TRUE` 与 `is_guest=TRUE`、幂等重放、`failed` 页与盘中未完结日的统一 T10 口径），**禁止在仓外运维脚本另写统计 SQL**；卡片仅输出聚合汇总，严禁包含用户真实持仓、邮箱、手机号等敏感信息。
 
 ### 7.3 分阶段实施计划与验收门禁
 

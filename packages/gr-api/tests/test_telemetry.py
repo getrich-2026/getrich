@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -623,6 +624,8 @@ def _sample_report() -> TelemetryReport:
         cohort_by="day",
         include_internal=False,
         excluded_internal_users=2,
+        include_guests=False,
+        excluded_guest_users=1,
         registration_funnel=RegistrationFunnel(
             registered_users=10,
             entry_viewed_users=8,
@@ -658,6 +661,8 @@ def test_cli_report_text_and_json_and_arg_validation(
 
     async def fake_run_report(pg, **kwargs):
         captured_calls.append(kwargs)
+        if kwargs["include_guests"]:
+            return replace(sample, include_guests=True, excluded_guest_users=0)
         return sample
 
     monkeypatch.setattr(telemetry_cli, "_run_report", fake_run_report)
@@ -676,16 +681,24 @@ def test_cli_report_text_and_json_and_arg_validation(
     assert rc == 0
     out = capsys.readouterr().out
     assert "注册至首次诊断成功转化漏斗" in out
+    assert captured_calls[-1]["include_guests"] is False
+    assert captured_calls[-1]["include_internal"] is False
+    assert "已排除内部账号" in out and "已排除游客账号" in out
+    assert "额外排除 1 个" in out
     assert "3/4 (75.0%) [未满窗 2]" in out
     assert "0/0 (N/A) [未满窗 6]" in out
     assert "匿名访问，不归因用户" in out
     assert captured_calls[-1]["start_date"] == date(2026, 12, 1)
 
     rc_json = telemetry_cli.main(
-        ["report", "--days", "14", "--as-of", "2026-12-16", "--format", "json"]
+        ["report", "--days", "14", "--as-of", "2026-12-16", "--include-guests", "--format", "json"]
     )
     assert rc_json == 0
     parsed = json.loads(capsys.readouterr().out)
+    assert captured_calls[-1]["include_guests"] is True
+    assert captured_calls[-1]["include_internal"] is False
+    assert parsed["include_guests"] is True
+    assert parsed["excluded_guest_users"] == 0
     assert parsed["retention_overall"]["d14"]["broad_revisit"]["rate"] == 0.75
     assert parsed["retention_overall"]["d28"]["broad_revisit"]["rate"] is None
 
@@ -829,8 +842,12 @@ def test_single_slot_release_precedes_background_telemetry_on_ok_and_error(
 def test_auth_http_routes_trigger_register_login_and_skip_refresh_telemetry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证 /v1/auth/register 与 /login 触发后台埋点，/refresh 绝不触发任何埋点。"""
-    settings = load_api_settings(Environment(tmp_path, {"JWT_SECRET": "auth-hook-secret"}))
+    """验证注册与登录触发后台埋点，续期和游客签发不产生埋点。"""
+    settings = load_api_settings(
+        Environment(
+            tmp_path, {"JWT_SECRET": "auth-hook-secret", "GETRICH_ALLOW_GUEST_AUTH": "true"}
+        )
+    )
     app = create_app(settings)
     recorded: list[dict] = []
 
@@ -881,10 +898,16 @@ def test_auth_http_routes_trigger_register_login_and_skip_refresh_telemetry(
         return_value={
             "rt_id": 1,
             "expires_at": datetime(2099, 1, 1, tzinfo=UTC),
+            "is_active": True,
+            "is_guest": False,
             "user_id": USER_ID,
             "name": "New",
         }
     )
     ref = client.post("/v1/auth/refresh", json={"refresh_token": "raw-refresh-token"})
     assert ref.status_code == 200
+    assert [e["event_name"] for e in recorded] == ["auth.register", "auth.login"]
+
+    guest = client.post("/v1/auth/guest")
+    assert guest.status_code == 200
     assert [e["event_name"] for e in recorded] == ["auth.register", "auth.login"]

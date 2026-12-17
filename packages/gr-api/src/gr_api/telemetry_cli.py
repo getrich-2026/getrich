@@ -3,6 +3,7 @@
 常用示例::
 
     uv run gr-telemetry report --days 30
+    uv run gr-telemetry report --days 30 --include-guests
     uv run gr-telemetry report --start-date 2026-12-01 --end-date 2026-12-15 --cohort-by week
     uv run gr-telemetry report --days 30 --format json
     uv run gr-telemetry mark-internal --email qa@getrich.io
@@ -77,6 +78,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="包含团队/开发/测试账号（默认排除 is_internal=TRUE）",
     )
     rep.add_argument(
+        "--include-guests",
+        action="store_true",
+        help="包含游客账号（默认在内部账号过滤后排除 is_guest=TRUE）",
+    )
+    rep.add_argument(
         "--format",
         choices=("text", "json"),
         default="text",
@@ -114,10 +120,15 @@ def format_report_text(report: TelemetryReport) -> str:
         if report.include_internal
         else f"已排除内部账号（当前库内标记 {report.excluded_internal_users} 个）"
     )
+    guest_desc = (
+        "含游客账号"
+        if report.include_guests
+        else f"已排除游客账号（按内部账号口径筛选后额外排除 {report.excluded_guest_users} 个）"
+    )
     lines: list[str] = [
         f"=== GetRich 外测观测报告 ({report.start_date} ~ {report.end_date}) ===",
         f"观察截止日: {report.as_of_date} ({report.timezone}) | "
-        f"队列粒度: {report.cohort_by} | 口径: {scope_desc}",
+        f"队列粒度: {report.cohort_by} | 口径: {scope_desc}，{guest_desc}",
         "",
         "[1] 注册至首次诊断成功转化漏斗（独立统计）",
         f"  注册用户数:         {report.registration_funnel.registered_users}",
@@ -208,6 +219,7 @@ async def _run_report(
     as_of_date: date,
     cohort_by: CohortGranularity,
     include_internal: bool,
+    include_guests: bool,
 ) -> TelemetryReport:
     conn = await open_cli_connection(postgres)
     try:
@@ -218,6 +230,7 @@ async def _run_report(
             as_of_date=as_of_date,
             cohort_by=cohort_by,
             include_internal=include_internal,
+            include_guests=include_guests,
         )
     finally:
         await conn.close()
@@ -281,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
                     as_of_date=as_of,
                     cohort_by=args.cohort_by,
                     include_internal=args.include_internal,
+                    include_guests=args.include_guests,
                 )
             )
             if args.format == "json":

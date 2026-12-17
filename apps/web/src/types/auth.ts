@@ -1,7 +1,8 @@
-/** 既有 /v1/auth/login 返回的 data；不额外持久化刷新凭证。 */
+/** 密码登录包含邮箱，游客和轮换响应只提供账号标记。 */
 export interface AuthUser {
   id: string
-  email: string
+  email?: string
+  is_guest?: boolean
   name: string
 }
 

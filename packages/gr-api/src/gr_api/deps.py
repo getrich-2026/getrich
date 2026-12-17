@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, TypeAlias
 from uuid import UUID, uuid4
 
@@ -14,7 +15,7 @@ import psycopg
 from fastapi import Depends, Header, Query, Request
 from gr_api.auth import verify_token
 from gr_api.config import ApiSettings
-from gr_api.errors import ApiError, Unauthorized
+from gr_api.errors import ApiError, Forbidden, Unauthorized
 from gr_api.logging_middleware import get_current_request_id
 from gr_api.pagination import (
     DEFAULT_PAGE_SIZE,
@@ -41,8 +42,16 @@ def get_settings(request: Request) -> ApiSettings:
 
 async def get_db() -> AsyncIterator[DictConnection]:
     """提供一个数据库连接（请求级别），用完自动归还连接池。"""
-    async with pg_pool.connection() as conn:
-        yield conn
+    borrowed = False
+    try:
+        async with pg_pool.connection() as conn:
+            borrowed = True
+            yield conn
+    except RuntimeError as exc:
+        if borrowed:
+            raise
+        logger.error("database pool unavailable: error_type=%s", type(exc).__name__)
+        raise ApiError("database service unavailable", http_status=503, code=5030) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -50,7 +59,15 @@ async def get_db() -> AsyncIterator[DictConnection]:
 # ---------------------------------------------------------------------------
 
 
-ActiveUserChecker: TypeAlias = Callable[[UUID], Awaitable[bool]]
+@dataclass(frozen=True)
+class UserAccountStatus:
+    """从同一次数据库读取取得的账号权限状态。"""
+
+    is_active: bool
+    is_guest: bool
+
+
+ActiveUserChecker: TypeAlias = Callable[[UUID], Awaitable[UserAccountStatus | bool]]
 _LOOKUP_ERRORS = (PoolTimeout, psycopg.Error, TimeoutError)
 _QUERY_TIMEOUT = 4.0
 _CLEANUP_TIMEOUT = 5.0
@@ -90,7 +107,7 @@ async def _cleanup_lookup(
     *,
     state: dict[str, bool],
     error: BaseException | None,
-    query_task: asyncio.Task[bool],
+    query_task: asyncio.Task[UserAccountStatus],
     query_timed_out: bool = False,
 ) -> None:
     """请求方独立计时，查询取消或事务退出期间驱动继续等待 I/O 也不能延长清理预算。"""
@@ -149,7 +166,7 @@ async def _cleanup_lookup(
 
 async def _execute_lookup_query(
     conn: DictConnection, user_id: UUID, state: dict[str, bool]
-) -> bool:
+) -> UserAccountStatus:
     # 池默认关闭 autocommit，第一条 SET 会先发 BEGIN。显式提交/回滚，避免
     # transaction() 在 BEGIN 取消时遗留嵌套计数，或在回滚失败时记录异常正文。
     await conn.execute("SET TRANSACTION READ ONLY")
@@ -157,14 +174,16 @@ async def _execute_lookup_query(
     await conn.execute("SET LOCAL statement_timeout = '3s'")
     async with conn.cursor() as cur:
         await cur.execute(
-            "SELECT is_active FROM app.users WHERE id = %(user_id)s",
+            "SELECT is_active, is_guest FROM app.users WHERE id = %(user_id)s",
             {"user_id": user_id},
         )
         row = await cur.fetchone()
-    return row is not None and row["is_active"] is True
+    if row is None:
+        return UserAccountStatus(False, False)
+    return UserAccountStatus(row["is_active"] is True, row["is_guest"] is True)
 
 
-async def _query_user_active(conn: DictConnection, user_id: UUID) -> bool:
+async def _query_user_active(conn: DictConnection, user_id: UUID) -> UserAccountStatus:
     state = {"started": False}
     query_task = asyncio.create_task(_execute_lookup_query(conn, user_id, state))
     error: BaseException | None = None
@@ -191,7 +210,7 @@ async def _query_user_active(conn: DictConnection, user_id: UUID) -> bool:
         )
 
 
-async def is_user_active(user_id: UUID) -> bool:
+async def _account_status(user_id: UUID) -> UserAccountStatus:
     """用独立短只读事务校验账号，业务依赖随后借到的连接必须仍为空闲状态。"""
     task = asyncio.current_task()
     before = task.cancelling() if task else 0
@@ -213,9 +232,13 @@ async def is_user_active(user_id: UUID) -> bool:
     raise ApiError("authentication service unavailable", http_status=503, code=5030) from failure
 
 
+async def is_user_active(user_id: UUID) -> bool:
+    return (await _account_status(user_id)).is_active
+
+
 async def get_active_user_checker() -> ActiveUserChecker:
     """仅提供校验函数，匿名请求不借连接。"""
-    return is_user_active
+    return _account_status
 
 
 def _extract_bearer_token(request: Request) -> str | None:
@@ -231,7 +254,7 @@ def _extract_bearer_token(request: Request) -> str | None:
     return parts[1]
 
 
-async def get_current_user(
+async def _authenticate_user(
     request: Request,
     active_checker: Annotated[ActiveUserChecker, Depends(get_active_user_checker)],
 ) -> str | None:
@@ -247,8 +270,14 @@ async def get_current_user(
             parsed_uid = UUID(sub)
         except ValueError as exc:
             raise Unauthorized("invalid or expired token") from exc
-        if not await active_checker(parsed_uid):
+        status = await active_checker(parsed_uid)
+        if isinstance(status, bool):
+            status = UserAccountStatus(status, False)
+        if not status.is_active:
             raise Unauthorized("user account is inactive or not found")
+        if status.is_guest and not get_settings(request).web.allow_guest_auth:
+            raise Unauthorized("guest access is disabled")
+        request.state.authenticated_is_guest = status.is_guest
         uid_str = str(parsed_uid)
         request.state.authenticated_user_id = uid_str
         return uid_str
@@ -256,9 +285,28 @@ async def get_current_user(
     # 开发期 mock 认证：任何人都能伪造该头，只在 GETRICH_ALLOW_MOCK_AUTH 开启时信任。
     x_user_id = request.headers.get("X-User-Id")
     if x_user_id and get_settings(request).web.allow_mock_auth:
+        request.state.authenticated_is_guest = False
         request.state.authenticated_user_id = x_user_id
         return x_user_id
     return None
+
+
+async def get_current_user(
+    request: Request, user_id: Annotated[str | None, Depends(_authenticate_user)]
+) -> str | None:
+    """常规业务默认拒绝游客，包括支持匿名访问的回测和订阅接口。"""
+    if getattr(request.state, "authenticated_is_guest", False):
+        raise Forbidden("guest accounts cannot access this resource")
+    return user_id
+
+
+async def require_diagnosis_user(
+    user_id: Annotated[str | None, Depends(_authenticate_user)],
+) -> str:
+    """仅诊断和前端埋点允许通过实时校验的游客。"""
+    if not user_id:
+        raise Unauthorized("auth required: please log in")
+    return user_id
 
 
 async def require_user(user_id: Annotated[str | None, Depends(get_current_user)]) -> str:
@@ -282,8 +330,6 @@ async def require_admin(
         return user_id
     if settings.is_dev:
         return user_id
-
-    from gr_api.errors import Forbidden
 
     raise Forbidden("admin permission required")
 
@@ -311,6 +357,8 @@ def page_dep(
 
 __all__ = [
     "ActiveUserChecker",
+    "UserAccountStatus",
+    "require_diagnosis_user",
     "is_user_active",
     "get_active_user_checker",
     "get_db",

@@ -386,6 +386,8 @@ class TelemetryReport:
     cohort_by: CohortGranularity
     include_internal: bool
     excluded_internal_users: int
+    include_guests: bool
+    excluded_guest_users: int
     registration_funnel: RegistrationFunnel
     action_counts: tuple[ActionCountItem, ...]
     retention_overall: CohortRetentionRow
@@ -450,6 +452,7 @@ async def build_telemetry_report(
     as_of_date: date | None = None,
     cohort_by: CohortGranularity = "day",
     include_internal: bool = False,
+    include_guests: bool = False,
 ) -> TelemetryReport:
     """按 Asia/Shanghai 自然日生成 T10 外测观测报告。
 
@@ -461,6 +464,7 @@ async def build_telemetry_report(
             避免盘中未完结自然日被判满窗导致留存低估）。
         cohort_by: 留存队列分组粒度（``day`` 或 ``week``）。
         include_internal: 是否包含 ``app.users.is_internal = TRUE`` 的账号（默认排除）。
+        include_guests: 是否纳入游客。默认排除经内部账号过滤后剩余的游客。
 
     Raises:
         ValueError: 日期范围非法或分组参数不受支持。
@@ -486,14 +490,28 @@ async def build_telemetry_report(
         "as_of_exclusive_ts": as_of_exclusive_ts,
         "cohort_by": cohort_by,
         "include_internal": include_internal,
+        "include_guests": include_guests,
     }
 
     async with db.cursor() as cur:
-        # 0. 当前排除的内部账号数（include_internal=True 时实际未排除任何账号，记 0）
-        await cur.execute("SELECT COUNT(*) AS cnt FROM app.users WHERE is_internal = TRUE")
-        internal_row = await cur.fetchone()
-        internal_total = int(internal_row["cnt"]) if internal_row else 0
-        excluded_internal_users = 0 if include_internal else internal_total
+        # 0. 按全库当前标记计数。先排内部账号，再排游客，双重标记不重复计数。
+        await cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE NOT %(include_internal)s AND is_internal = TRUE
+                ) AS excluded_internal,
+                COUNT(*) FILTER (
+                    WHERE NOT %(include_guests)s AND is_guest = TRUE
+                      AND (%(include_internal)s OR is_internal = FALSE)
+                ) AS excluded_guests
+            FROM app.users
+            WHERE is_internal = TRUE OR is_guest = TRUE
+            """,
+            params,
+        )
+        excluded = await cur.fetchone()
+        assert excluded is not None
 
         # 1. 独立统计：注册至首次诊断成功的转化漏斗
         await cur.execute(
@@ -504,6 +522,7 @@ async def build_telemetry_report(
                 WHERE created_at >= %(start_ts)s
                   AND created_at < %(end_exclusive_ts)s
                   AND (%(include_internal)s OR is_internal = FALSE)
+                  AND (%(include_guests)s OR is_guest = FALSE)
             ),
             user_steps AS (
                 SELECT
@@ -551,6 +570,7 @@ async def build_telemetry_report(
                 WHERE created_at >= %(start_ts)s
                   AND created_at < %(end_exclusive_ts)s
                   AND (%(include_internal)s OR is_internal = FALSE)
+                  AND (%(include_guests)s OR is_guest = FALSE)
             )
             SELECT
                 COALESCE(NULLIF(e.properties->>'error_code', ''), 'unknown') AS reason,
@@ -585,6 +605,7 @@ async def build_telemetry_report(
                 WHERE created_at >= %(start_ts)s
                   AND created_at < %(end_exclusive_ts)s
                   AND (%(include_internal)s OR is_internal = FALSE)
+                  AND (%(include_guests)s OR is_guest = FALSE)
             )
             SELECT
                 COALESCE(NULLIF(e.properties->>'abandon_reason', ''), 'unspecified') AS reason,
@@ -638,14 +659,15 @@ async def build_telemetry_report(
                   'diagnosis.result_exported'
               )
               AND (
-                  %(include_internal)s
-                  OR (
+                  (
                       e.event_name = 'diagnosis.share_viewed'
-                      AND COALESCE(share_owner.is_internal, FALSE) = FALSE
+                      AND (%(include_internal)s OR COALESCE(share_owner.is_internal, FALSE) = FALSE)
+                      AND (%(include_guests)s OR COALESCE(share_owner.is_guest, FALSE) = FALSE)
                   )
                   OR (
                       e.event_name <> 'diagnosis.share_viewed'
-                      AND u.is_internal = FALSE
+                      AND (%(include_internal)s OR u.is_internal = FALSE)
+                      AND (%(include_guests)s OR u.is_guest = FALSE)
                   )
               )
             GROUP BY e.event_name
@@ -682,6 +704,7 @@ async def build_telemetry_report(
                 SELECT id
                 FROM app.users
                 WHERE (%(include_internal)s OR is_internal = FALSE)
+                  AND (%(include_guests)s OR is_guest = FALSE)
             ),
             user_d0 AS (
                 SELECT
@@ -820,7 +843,9 @@ async def build_telemetry_report(
         timezone="Asia/Shanghai",
         cohort_by=cohort_by,
         include_internal=include_internal,
-        excluded_internal_users=excluded_internal_users,
+        excluded_internal_users=int(excluded["excluded_internal"]),
+        include_guests=include_guests,
+        excluded_guest_users=int(excluded["excluded_guests"]),
         registration_funnel=funnel,
         action_counts=action_counts,
         retention_overall=overall,

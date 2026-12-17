@@ -1,26 +1,20 @@
 import axios, { type AxiosRequestConfig } from 'axios'
 import type { ApiResponse } from '@/types/common'
+import { apiOptions, demoUserId, diagnosisMock, ensureSession, recoverSession, tokenVersion } from './auth'
 
-// 后端基址由 VITE_API_BASE_URL 提供（值里已含 /v1 前缀）。
-// 不要在源码里硬编码服务器地址 —— 本仓库是公开仓库。
-const client = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL,
-  timeout: 10000,
-})
+const client = axios.create(apiOptions)
 
-// 请求拦截器：每次请求自动带上 token + 开发期 mock 用户头
-client.interceptors.request.use((config) => {
+type SessionConfig = AxiosRequestConfig & { _tokenVersion?: number; _retried?: boolean }
+
+client.interceptors.request.use(async (config) => {
+  if (config.url?.startsWith('/diagnosis/') || config.url === '/telemetry/events') {
+    await ensureSession()
+  }
+  const sessionConfig: SessionConfig = config
+  sessionConfig._tokenVersion = tokenVersion
   const token = localStorage.getItem('token')
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`
-  }
-  // 开发期 mock 认证：后端读 X-User-Id 头识别用户。
-  // 缺了它，is_subscribed / subscription_info 这类跟用户相关的字段全是默认值。
-  // 切到真实 JWT 后可以删掉。
-  const demoUserId = import.meta.env.VITE_DEMO_USER_ID
-  if (demoUserId && !config.headers['X-User-Id']) {
-    config.headers['X-User-Id'] = demoUserId
-  }
+  if (!demoUserId && token) config.headers.Authorization = `Bearer ${token}`
+  if (demoUserId && !config.headers['X-User-Id']) config.headers['X-User-Id'] = demoUserId
   return config
 })
 
@@ -40,14 +34,17 @@ client.interceptors.response.use(
     }
     return response
   },
-  (error) => {
-    if (error.response?.status === 401) {
-      // token 过期，跳回登录页
-      localStorage.removeItem('token')
-      window.location.href = '/'
+  async (error: unknown) => {
+    if (!axios.isAxiosError(error) || error.response?.status !== 401 || demoUserId || diagnosisMock) throw error
+    const config: SessionConfig | undefined = error.config
+    if (!config || config._retried || config._tokenVersion === undefined) throw error
+    config._retried = true
+    if (tokenVersion <= config._tokenVersion || !localStorage.getItem('token')) {
+      await recoverSession()
     }
-    return Promise.reject(error)
-  }
+    // 重新经过请求拦截器更新 Bearer，沿用序列化后的请求体和幂等键。
+    return client.request(config)
+  },
 )
 
 // 各 api 模块统一走这层：返回的就是后端信封里的 data，类型即 T。

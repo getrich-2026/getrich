@@ -9,7 +9,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from gr_api import deps
 from gr_api.auth import create_token
@@ -345,3 +345,76 @@ def test_signed_malformed_jwt_payload_and_exp_return_401(tmp_path: Path, raw_bod
     _security(diag)
 
     checker.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "enabled,guest,active,diagnosis_status,other_status",
+    [
+        (True, True, True, 418, 403),
+        (False, True, True, 401, 401),
+        (True, True, False, 401, 401),
+        (False, True, False, 401, 401),
+        (False, False, True, 418, 418),
+        (True, False, True, 418, 418),
+    ],
+)
+def test_guest_permissions_at_business_boundary(
+    tmp_path: Path,
+    enabled: bool,
+    guest: bool,
+    active: bool,
+    diagnosis_status: int,
+    other_status: int,
+) -> None:
+    """使用真实挂载路由。418 仅表示通过认证并到达业务连接边界，不执行后续读写。"""
+
+    app = _app(
+        tmp_path,
+        GETRICH_ALLOW_GUEST_AUTH=str(enabled),
+        GETRICH_V1_DIAGNOSIS_ONLY="false",
+        GETRICH_ADMIN_USER_IDS=str(USER),
+    )
+    checker = override_active_user(app)
+    checker.return_value = deps.UserAccountStatus(is_active=active, is_guest=guest)
+
+    async def business_boundary(request: Request) -> None:
+        assert request.state.authenticated_user_id == str(USER)
+        assert request.state.authenticated_is_guest is guest
+        raise HTTPException(status_code=418)
+
+    app.dependency_overrides[deps.get_db] = business_boundary
+    client = TestClient(app, headers={"Authorization": _jwt()})
+    snapshot = f"/v1/diagnosis/snapshots/{USER}"
+    diagnosis_routes = [
+        ("GET", "/v1/diagnosis/instruments/search"),
+        ("GET", "/v1/diagnosis/options"),
+        ("GET", "/v1/diagnosis/spec-versions"),
+        ("GET", "/v1/diagnosis/spec-versions/current"),
+        ("POST", "/v1/diagnosis/snapshots"),
+        ("GET", "/v1/diagnosis/snapshots"),
+        ("DELETE", snapshot),
+        ("POST", f"{snapshot}/recompute"),
+        ("GET", f"{snapshot}/result"),
+        ("GET", f"{snapshot}/report"),
+        ("GET", f"{snapshot}/data-quality"),
+        ("POST", f"{snapshot}/share"),
+        ("DELETE", SHARE),
+        ("POST", "/v1/telemetry/events"),
+    ]
+    other_routes = [
+        ("GET", "/v1/user/orders"),
+        ("POST", "/v1/strategies/sample/subscribe"),
+        ("GET", "/v1/strategies/sample/subscription"),
+        ("GET", "/v1/backtest-jobs"),
+        ("POST", "/v1/backtest-jobs/backtest"),
+        ("POST", "/v1/backtest-jobs/sweep"),
+        ("POST", "/v1/backtest-jobs/walk-forward"),
+        ("GET", "/v1/user/signal-settings"),
+        ("GET", "/v1/admin/imports/history"),
+    ]
+    for routes, expected in ((diagnosis_routes, diagnosis_status), (other_routes, other_status)):
+        for method, path in routes:
+            checker.reset_mock()
+            response = client.request(method, path)
+            assert response.status_code == expected, (method, path, response.status_code)
+            checker.assert_awaited_once_with(USER)

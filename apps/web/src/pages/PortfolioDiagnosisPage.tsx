@@ -1,34 +1,27 @@
-/* 持仓诊断页。
- *
- * 交互结构沿用 2026-07-29 版（搜索 + 批量导入 + 双 mode），数据层按
- * Apifox 2.0.0 提交 plans[].holdings + intent，并消费 ready/unavailable/failed
- * 三态结果。仅后端网络错误或 5xx 时降级浏览器 mock，业务错误如实展示。
- * 调仓推演使用 before/after 两个 plan；分享仍属于 P2 预留能力。
- */
-
-import { useMemo, useRef, useState } from 'react'
-import { useMutation, useQuery, keepPreviousData } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useIsMutating, useMutation, useQuery } from '@tanstack/react-query'
 import { Search, X, ClipboardPaste, Sparkles, GitCompareArrows, PieChart, Trash2 } from 'lucide-react'
-import { runDiagnosis, searchSymbols } from '@/api/diagnosis'
+import { diagnosisMock, ensureSession } from '@/api/auth'
+import { trackDiagnosis } from '@/api/telemetry'
+import { formatApiError, recordReportView, runDiagnosis, searchSymbols } from '@/api/diagnosis'
 import type {
   DiagnosisResult,
   SnapshotRequest,
   SymbolSuggestion,
 } from '@/types/diagnosis'
-import DiagnosisReport from '@/components/portfolio/DiagnosisReport'
+import DiagnosisReport, { ComparisonCard } from '@/components/portfolio/DiagnosisReport'
 
 /* ─── 类型 ───────────────────────────────────────────────────────────────── */
 interface HoldingRow {
   instrument_id: number
   symbol: string
   name: string
-  industry: string
   weight: number
 }
 
 interface BatchFeedback {
   token: string
-  status: 'added' | 'duplicate' | 'unknown'
+  status: 'added' | 'duplicate' | 'unknown' | 'ambiguous'
   name?: string
 }
 
@@ -42,7 +35,7 @@ function MockBadge() {
       background: 'var(--gr-orange-light)', border: '1px solid #FDE68A',
       fontSize: 11, color: '#92400E',
     }}>
-      离线 Mock 模式：后端 API 未连接，当前结果为浏览器内置行情快照（2026-07-29）本地计算。后端上线后自动切换。
+      开发演示模式，当前报告使用本地模拟数据。
     </div>
   )
 }
@@ -68,17 +61,22 @@ const cardStyle: React.CSSProperties = {
   boxShadow: 'var(--gr-card-shadow)', padding: '18px 20px',
 }
 
-/* 从搜索结果中取最佳匹配：精确代码/名称/拼音优先 */
-function bestMatch(token: string, list: SymbolSuggestion[]): SymbolSuggestion | null {
-  if (!list.length) return null
-  const kw = token.toLowerCase()
-  return (
-    list.find((u) => u.symbol.toLowerCase() === kw) ??
-    list.find((u) => u.symbol.split('.')[0] === token) ??
-    list.find((u) => u.name === token) ??
-    list.find((u) => (u.pinyin ?? '').toLowerCase() === kw) ??
-    list[0]
+function bestMatch(token: string, list: SymbolSuggestion[]) {
+  const key = token.toUpperCase()
+  const exact = list.filter(({ symbol, name }) =>
+    symbol.toUpperCase() === key || symbol.split('.')[0] === key || name === token,
   )
+  if (exact.length === 1) return exact[0]
+  return list.length === 1 ? list[0] : null
+}
+
+function newHolding({ instrument_id, symbol, name }: SymbolSuggestion): HoldingRow {
+  return { instrument_id, symbol, name, weight: 1 }
+}
+
+function ReportView({ result }: { result: DiagnosisResult }) {
+  useEffect(() => { recordReportView(result) }, [result])
+  return diagnosisMock ? <MockBadge /> : null
 }
 
 /** 持仓行 → 契约 HoldingItem；诊断计算只提交 symbol + weight。 */
@@ -97,13 +95,24 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
   const [keyword, setKeyword] = useState('')
   const [dropOpen, setDropOpen] = useState(false)
 
-  const { data: suggestions = [], isFetching } = useQuery({
-    queryKey: ['diagnosis-symbol-search', keyword.trim()],
-    queryFn: () => searchSymbols(keyword.trim()),
-    enabled: keyword.trim().length > 0,
+  const [query, setQuery] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setQuery(keyword.trim()), 250)
+    return () => clearTimeout(timer)
+  }, [keyword])
+
+  const waiting = query !== keyword.trim()
+  const { data, isFetching, error } = useQuery({
+    queryKey: ['diagnosis-symbol-search', query],
+    queryFn: () => searchSymbols(query),
+    enabled: !waiting && !!query,
     staleTime: 60 * 1000,
-    placeholderData: keepPreviousData,
+    networkMode: 'always',
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   })
+  const suggestions = waiting || error ? [] : data ?? []
 
   return (
     <div style={{ position: 'relative', flex: 1, minWidth: 220 }}>
@@ -113,17 +122,21 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
       }} />
       <input
         value={keyword}
-        onChange={(e) => { setKeyword(e.target.value); setDropOpen(true) }}
+        onChange={(e) => {
+          setKeyword(e.target.value)
+          setDropOpen(true)
+          void trackDiagnosis('diagnosis.input_started')
+        }}
         onFocus={() => setDropOpen(true)}
         onBlur={() => setTimeout(() => setDropOpen(false), 150)}
-        placeholder={placeholder ?? '搜索代码 / 简称 / 拼音首字母，如 600519、茅台、gzmt'}
+        placeholder={placeholder ?? '搜索代码 / 简称，如 600519、茅台'}
         style={{ ...inputStyle, width: '100%', paddingLeft: 30, boxSizing: 'border-box' }}
       />
       {dropOpen && keyword.trim().length > 0 && (
         <div style={{
           position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 30, marginTop: 4,
           background: 'var(--gr-card)', border: '1px solid var(--gr-border)',
-          borderRadius: 10, boxShadow: 'var(--gr-card-shadow-hover)', overflow: 'hidden',
+          borderRadius: 10, boxShadow: 'var(--gr-card-shadow-hover)', maxHeight: 320, overflowY: 'auto',
         }}>
           {suggestions.map((u) => {
             const added = exclude.has(u.symbol)
@@ -143,7 +156,6 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
               >
                 <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--gr-text)' }}>{u.name}</span>
                 <span style={{ fontSize: 10, color: 'var(--gr-text-tertiary)' }}>{u.symbol}</span>
-                <span style={{ fontSize: 10, color: 'var(--gr-text-tertiary)' }}>{u.industry}</span>
                 {u.mktcap != null && (
                   <span style={{ fontSize: 10, color: 'var(--gr-text-tertiary)', fontVariantNumeric: 'tabular-nums' }}>
                     {u.mktcap >= 10000 ? `${(u.mktcap / 10000).toFixed(1)}万亿` : `${u.mktcap.toFixed(0)}亿`}
@@ -155,12 +167,13 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
               </button>
             )
           })}
-          {suggestions.length === 0 && !isFetching && (
+          {!waiting && error && <p role="alert" className="p-3 text-xs text-red-700">搜索失败，{formatApiError(error)}</p>}
+          {!waiting && !error && suggestions.length === 0 && !isFetching && (
             <div style={{ padding: '10px 12px', fontSize: 11, color: 'var(--gr-text-tertiary)' }}>
-              未找到匹配标的（当前覆盖主要 A 股，全市场行情库接入中）
+              未找到匹配标的，请核对沪深 A 股代码或简称
             </div>
           )}
-          {isFetching && (
+          {(waiting || isFetching) && (
             <div style={{ padding: '10px 12px', fontSize: 11, color: 'var(--gr-text-tertiary)' }}>搜索中…</div>
           )}
         </div>
@@ -180,14 +193,19 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchText, setBatchText] = useState('')
   const [batchFeedback, setBatchFeedback] = useState<BatchFeedback[]>([])
-  const [batchRunning, setBatchRunning] = useState(false)
+  const [limitError, setLimitError] = useState('')
 
   const selected = useMemo(() => new Set(rows.map((r) => r.symbol)), [rows])
   const totalWeight = rows.reduce((s, r) => s + r.weight, 0)
 
   const addRow = (u: SymbolSuggestion) => {
     if (selected.has(u.symbol)) return
-    onChange([...rows, { instrument_id: u.instrument_id, symbol: u.symbol, name: u.name, industry: u.industry ?? '-', weight: 1 }])
+    if (rows.length >= 100) {
+      setLimitError('每个方案最多 100 行，请先移除部分持仓')
+      return
+    }
+    setLimitError('')
+    onChange([...rows, newHolding(u)])
   }
 
   const removeRow = (symbol: string) => onChange(rows.filter((r) => r.symbol !== symbol))
@@ -196,35 +214,41 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
     onChange(rows.map((r) => (r.symbol === symbol ? { ...r, weight: w } : r)))
 
   /* 批量导入：逐 token 调搜索接口识别，全市场量级下同样成立 */
-  const runBatchImport = async () => {
-    const tokens = batchText.split(/[,，、;；\s\n]+/).map((t) => t.trim()).filter(Boolean)
-    if (!tokens.length) return
-    setBatchRunning(true)
-    const feedback: BatchFeedback[] = []
-    let next = [...rows]
-    for (const token of tokens) {
-      try {
-        const hit = bestMatch(token, await searchSymbols(token))
+  const batch = useMutation({
+    mutationKey: ['diagnosis'],
+    networkMode: 'always',
+    mutationFn: async () => {
+      const tokens = batchText.split(/[,，、;；\s]+/).filter(Boolean)
+      if (tokens.length + rows.length > 100) {
+        throw new Error('每个方案最多 100 行，已有持仓、重复项和零权重行均计入上限')
+      }
+      const feedback: BatchFeedback[] = []
+      const next = [...rows]
+      for (const token of tokens) {
+        const matches = await searchSymbols(token)
+        const hit = bestMatch(token, matches)
         if (!hit) {
-          feedback.push({ token, status: 'unknown' })
+          feedback.push({ token, status: matches.length ? 'ambiguous' : 'unknown' })
         } else if (next.some((r) => r.symbol === hit.symbol)) {
           feedback.push({ token, status: 'duplicate', name: hit.name })
         } else {
-          next = [...next, { instrument_id: hit.instrument_id, symbol: hit.symbol, name: hit.name, industry: hit.industry ?? '-', weight: 1 }]
+          next.push(newHolding(hit))
           feedback.push({ token, status: 'added', name: hit.name })
         }
-      } catch {
-        feedback.push({ token, status: 'unknown' })
       }
-    }
-    onChange(next)
-    setBatchFeedback(feedback)
-    onUnresolved?.(feedback.filter((f) => f.status === 'unknown').map((f) => f.token))
-    setBatchRunning(false)
-  }
+      return { next, feedback }
+    },
+    onSuccess: ({ next, feedback }) => {
+      onChange(next)
+      setBatchFeedback(feedback)
+      onUnresolved?.(feedback.filter((f) => f.status === 'unknown').map((f) => f.token))
+    },
+  })
+  const batchRunning = batch.isPending
 
   return (
     <div>
+      {limitError && rows.length >= 100 && <p role="alert">{limitError}</p>}
       {/* 搜索 + 批量导入 */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
         <SymbolSearch onAdd={addRow} exclude={selected} />
@@ -248,12 +272,15 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
           background: 'var(--gr-bg)', padding: 14, marginBottom: 14,
         }}>
           <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--gr-text-secondary)', marginBottom: 6 }}>
-            批量导入标的
+            每个方案最多 100 行，已有持仓、重复项和零权重行均计入上限。
           </div>
           <textarea
             value={batchText}
-            onChange={(e) => setBatchText(e.target.value)}
-            placeholder={'粘贴代码 / 简称 / 拼音首字母，用逗号、空格或换行分隔。无法识别的条目将逐条反馈并跳过。\n例如：600519, 300750, 平安, gzmt'}
+            onChange={(e) => {
+              setBatchText(e.target.value)
+              void trackDiagnosis('diagnosis.input_started')
+            }}
+            placeholder={'粘贴代码 / 简称，用逗号、空格或换行分隔。无法识别的条目将逐条反馈并跳过。\n例如：600519, 300750, 平安'}
             style={{
               ...inputStyle, width: '100%', minHeight: 72, resize: 'vertical',
               boxSizing: 'border-box', background: 'var(--gr-card)', lineHeight: 1.7,
@@ -261,8 +288,8 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
           />
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
             <button
-              onClick={runBatchImport}
-              disabled={batchRunning}
+              onClick={() => { setBatchFeedback([]); batch.mutate() }}
+              disabled={batchRunning || !batchText.trim()}
               style={{
                 padding: '7px 16px', borderRadius: 8, fontSize: 12, fontWeight: 600,
                 cursor: 'pointer', border: 'none', background: 'var(--gr-text)', color: '#fff',
@@ -272,12 +299,14 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
               {batchRunning ? '识别中…' : '识别并加入（等权）'}
             </button>
           </div>
+          {batch.error && <p role="alert" className="text-xs text-red-700">本次未导入，{formatApiError(batch.error)}</p>}
           {batchFeedback.length > 0 && (
             <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {batchFeedback.map((f) => (
-                <div key={f.token} style={{ fontSize: 11, color: 'var(--gr-text-secondary)' }}>
+              {batchFeedback.map((f, index) => (
+                <div key={`${f.token}-${index}`} style={{ fontSize: 11, color: 'var(--gr-text-secondary)' }}>
                   {f.status === 'added' && <span style={{ color: 'var(--gr-green)' }}>✓ 已识别 · {f.name}</span>}
                   {f.status === 'duplicate' && <span style={{ color: 'var(--gr-orange)' }}>· {f.name} 组合中已存在，忽略重复</span>}
+                  {f.status === 'ambiguous' && <span>「{f.token}」匹配多个标的，已跳过，请输入完整代码</span>}
                   {f.status === 'unknown' && <span style={{ color: 'var(--gr-red)' }}>✕ 「{f.token}」未识别该证券代码/名称，已跳过</span>}
                 </div>
               ))}
@@ -292,7 +321,7 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ borderBottom: '1px solid var(--gr-border-light)' }}>
-                {['标的', '行业', '权重', '占比(归一化)', ''].map((h) => (
+                {['标的', '权重', '占比(归一化)', ''].map((h) => (
                   <th key={h} style={{
                     textAlign: 'left', paddingBottom: 8, paddingRight: 12,
                     fontSize: 10, fontWeight: 600, color: 'var(--gr-text-tertiary)', whiteSpace: 'nowrap',
@@ -308,12 +337,6 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
                     <td style={{ padding: '8px 12px 8px 0', whiteSpace: 'nowrap' }}>
                       <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--gr-text)' }}>{r.name}</span>
                       <span style={{ fontSize: 10, color: 'var(--gr-text-tertiary)', marginLeft: 6 }}>{r.symbol}</span>
-                    </td>
-                    <td style={{ padding: '8px 12px 8px 0' }}>
-                      <span style={{
-                        fontSize: 10, padding: '2px 8px', borderRadius: 4, fontWeight: 600,
-                        background: 'var(--gr-blue-light)', color: 'var(--gr-blue)', whiteSpace: 'nowrap',
-                      }}>{r.industry}</span>
                     </td>
                     <td style={{ padding: '8px 12px 8px 0' }}>
                       <input
@@ -354,6 +377,7 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
             </tbody>
           </table>
           <div style={{ fontSize: 10, color: 'var(--gr-text-tertiary)', marginTop: 8 }}>
+            {rows.some(r => r.weight === 0) && <p className="text-amber-700">权重为 0 的行将不参与提交，仍计入 100 行上限。</p>}
             权重合计 {totalWeight.toFixed(1)}，将按归一化（占比缩放）处理 · 已选 {rows.length} 只
             （权重全部保持 1 时按等权计算）
           </div>
@@ -365,7 +389,7 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
           fontSize: 11, color: 'var(--gr-text-tertiary)', lineHeight: 1.8,
         }}>
           还没有持仓——用上方搜索框逐只添加，或点「批量导入」一次粘贴多只<br />
-          支持代码 / 简称 / 拼音首字母识别
+          支持代码 / 简称识别
         </div>
       )}
     </div>
@@ -415,27 +439,46 @@ function ModeSwitch({ mode, onChange }: { mode: Mode; onChange: (m: Mode) => voi
    主页面
    ═══════════════════════════════════════════════════════════════════════════ */
 export default function PortfolioDiagnosisPage() {
+  const session = useQuery({
+    queryKey: ['diagnosis-session'],
+    queryFn: ensureSession,
+    enabled: !diagnosisMock,
+    networkMode: 'always',
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
+  useEffect(() => {
+    if (session.isSuccess) void trackDiagnosis('diagnosis.entry_viewed')
+  }, [session.isSuccess])
+  const busy = useIsMutating({ mutationKey: ['diagnosis'] }) > 0
   const [mode, setMode] = useState<Mode>('diagnose')
   const [holdings, setHoldings] = useState<HoldingRow[]>([])
 
   return (
-    <div style={{ maxWidth: 960, margin: '0 auto', padding: '28px 24px 80px' }}>
+    <div style={{ width: '100%', maxWidth: 960, margin: '0 auto', padding: '28px 24px 80px' }}>
       <div style={{ marginBottom: 16 }}>
         <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--gr-text)', margin: '0 0 6px' }}>
           持仓工作台
         </h1>
         <p style={{ fontSize: 12, color: 'var(--gr-text-tertiary)', margin: 0 }}>
-          组合画像 · 分散度真相 · 风险画像 · 调仓推演 — 基于真实日线行情的量化分析
+          查看持仓分布与风险来源，比较调仓前后的变化。
         </p>
       </div>
 
-      <ModeSwitch mode={mode} onChange={setMode} />
-
-      {mode === 'diagnose' ? (
-        <DiagnoseMode holdings={holdings} setHoldings={setHoldings} />
-      ) : (
-        <RebalanceMode holdings={holdings} setHoldings={setHoldings} />
-      )}
+      {session.error && <p role="alert" className="my-4 text-sm text-red-700">
+        {formatApiError(session.error)}
+        <button className="ml-3 underline" disabled={session.isFetching} onClick={() => void session.refetch()}>重试</button>
+      </p>}
+      {!diagnosisMock && session.isPending && <p role="status" className="mb-4 text-sm">正在建立会话…</p>}
+      <fieldset disabled={busy || (!diagnosisMock && !session.isSuccess)} className="min-w-0">
+        <ModeSwitch mode={mode} onChange={setMode} />
+        {mode === 'diagnose' ? (
+          <DiagnoseMode holdings={holdings} setHoldings={setHoldings} />
+        ) : (
+          <RebalanceMode holdings={holdings} setHoldings={setHoldings} />
+        )}
+      </fieldset>
     </div>
   )
 }
@@ -448,11 +491,13 @@ function DiagnoseMode({ holdings, setHoldings }: {
   setHoldings: (rows: HoldingRow[]) => void
 }) {
   const [result, setResult] = useState<DiagnosisResult | null>(null)
-  const [exampleLoading, setExampleLoading] = useState(false)
   const [unresolvedSymbols, setUnresolvedSymbols] = useState<string[]>([])
   const resultsRef = useRef<HTMLDivElement>(null)
 
   const diagnoseMut = useMutation({
+    onMutate: () => setResult(null),
+    mutationKey: ['diagnosis'],
+    networkMode: 'always',
     mutationFn: runDiagnosis,
     onSuccess: (data) => {
       setResult(data)
@@ -471,18 +516,26 @@ function DiagnoseMode({ holdings, setHoldings }: {
   }
 
   /* 示例组合：通过搜索接口逐只解析，不依赖本地全量标的池 */
-  const loadExample = async (symbols: string[]) => {
-    setExampleLoading(true)
-    const rows: HoldingRow[] = []
-    for (const s of symbols) {
-      try {
-        const hit = bestMatch(s, await searchSymbols(s))
-        if (hit) rows.push({ instrument_id: hit.instrument_id, symbol: hit.symbol, name: hit.name, industry: hit.industry ?? '-', weight: 1 })
-      } catch { /* 忽略单只失败 */ }
-    }
-    setHoldings(rows)
-    setExampleLoading(false)
-  }
+  const example = useMutation({
+    mutationKey: ['diagnosis'],
+    networkMode: 'always',
+    mutationFn: async (symbols: string[]) => {
+      void trackDiagnosis('diagnosis.input_started')
+      const rows: HoldingRow[] = []
+      for (const symbol of symbols) {
+        const hit = bestMatch(symbol, await searchSymbols(symbol))
+        if (!hit || hit.symbol !== symbol) throw new Error(`未找到示例标的 ${symbol}`)
+        rows.push(newHolding(hit))
+      }
+      return rows
+    },
+    onSuccess: (rows) => {
+      setHoldings(rows)
+      setUnresolvedSymbols([])
+      setResult(null)
+    },
+  })
+  const exampleLoading = example.isPending
 
   const validCount = holdings.filter((h) => h.weight > 0).length
 
@@ -503,7 +556,7 @@ function DiagnoseMode({ holdings, setHoldings }: {
                 key={ex.key}
                 title={ex.desc}
                 disabled={exampleLoading}
-                onClick={() => loadExample(ex.symbols)}
+                onClick={() => example.mutate(ex.symbols)}
                 style={{
                   fontSize: 10, padding: '5px 10px', borderRadius: 7, cursor: 'pointer',
                   border: '1px solid var(--gr-border)', background: 'var(--gr-card)',
@@ -517,7 +570,8 @@ function DiagnoseMode({ holdings, setHoldings }: {
           </div>
         </div>
 
-        <HoldingsEditor rows={holdings} onChange={setHoldings} onUnresolved={setUnresolvedSymbols} />
+        {example.error && <p role="alert" className="text-xs text-red-700">示例加载失败，{formatApiError(example.error)}</p>}
+        <HoldingsEditor rows={holdings} onChange={(rows) => { setHoldings(rows); setResult(null) }} onUnresolved={setUnresolvedSymbols} />
       </div>
 
       <button
@@ -538,7 +592,7 @@ function DiagnoseMode({ holdings, setHoldings }: {
       </button>
       {diagnoseMut.isError && (
         <p style={{ fontSize: 11, color: 'var(--gr-red)', marginTop: 8 }}>
-          诊断失败：{(diagnoseMut.error as Error).message}
+          诊断失败：{formatApiError(diagnoseMut.error)}
         </p>
       )}
 
@@ -552,15 +606,15 @@ function DiagnoseMode({ holdings, setHoldings }: {
 
       {result && !diagnoseMut.isPending && (
         <div ref={resultsRef} style={{ scrollMarginTop: 16 }}>
-          {result.mock && <MockBadge />}
+          <ReportView result={result} />
           {unresolvedSymbols.length > 0 && (
             <div style={{
               marginTop: 16, borderRadius: 10, padding: '10px 14px',
               background: 'var(--gr-orange-light)', border: '1px solid #FDE68A',
               fontSize: 11, color: '#92400E',
             }}>
-              {unresolvedSymbols.map((s) => (
-                <div key={s}>「{s}」未能识别，已跳过</div>
+              {unresolvedSymbols.map((s, index) => (
+                <div key={`${s}-${index}`}>「{s}」未能识别，已跳过</div>
               ))}
             </div>
           )}
@@ -599,6 +653,9 @@ function RebalanceMode({ holdings, setHoldings }: {
   const afterRows = after ?? holdings
 
   const compareMut = useMutation({
+    onMutate: () => setResult(null),
+    mutationKey: ['diagnosis'],
+    networkMode: 'always',
     mutationFn: () => {
       const beforeItems = toHoldingItems(holdings)
       const afterItems = toHoldingItems(afterRows)
@@ -683,7 +740,7 @@ function RebalanceMode({ holdings, setHoldings }: {
             默认复制当前持仓，在此基础上增删改
           </span>
         </div>
-        <HoldingsEditor rows={afterRows} onChange={setAfter} />
+        <HoldingsEditor rows={afterRows} onChange={(rows) => { setAfter(rows); setResult(null) }} />
       </div>
 
       <button
@@ -703,22 +760,16 @@ function RebalanceMode({ holdings, setHoldings }: {
       </button>
       {compareMut.isError && (
         <p style={{ fontSize: 11, color: 'var(--gr-red)', marginTop: 8 }}>
-          推演失败：{(compareMut.error as Error).message}
+          推演失败：{formatApiError(compareMut.error)}
         </p>
       )}
 
       {/* 推演结果：before/after 已作为两个独立 plan 提交，展示调整后报告。 */}
       {result && (
         <div className="fade-in" style={{ marginTop: 16 }}>
-          {result.mock && <MockBadge />}
-          <div style={cardStyle}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--gr-text)', marginBottom: 4 }}>
-              调整后组合 · 诊断报告
-            </div>
-            <p style={{ fontSize: 11, color: 'var(--gr-text-tertiary)', margin: 0 }}>
-              已按 {result.resolved_intent} 同时提交调整前与调整后两个方案；下方展示 after 方案结果。
-            </p>
-          </div>
+          <ReportView result={result} />
+          <ComparisonCard result={result} />
+          <h2 className="mt-5 font-bold">调整后组合 · 诊断报告</h2>
           <DiagnosisReport result={result} planId="after" />
         </div>
       )}

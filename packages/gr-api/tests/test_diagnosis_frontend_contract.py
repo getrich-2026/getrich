@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from gr_api.deps import get_db, require_user
+from gr_api.deps import get_db, require_diagnosis_user
 from gr_api.diagnosis_calc.exposure import (
     CalcHolding,
     IndustryAssignment,
@@ -389,7 +389,7 @@ def api_client(monkeypatch: pytest.MonkeyPatch):
         return "11111111-1111-1111-1111-111111111111"
 
     app.dependency_overrides[get_db] = db
-    app.dependency_overrides[require_user] = user
+    app.dependency_overrides[require_diagnosis_user] = user
     result, _ = fixture_result()
 
     async def get_result(*args, **kwargs):

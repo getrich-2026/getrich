@@ -61,6 +61,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.http_status,
+            headers=exc.headers,
             content=error_payload(exc.code, exc.message, _request_id(request)),
         )
 

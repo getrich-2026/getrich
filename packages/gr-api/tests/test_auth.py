@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone as tz
 
 import bcrypt
+from fastapi import Response
 from gr_api.config import load_api_settings
 from gr_api.errors import BadRequest, Unauthorized
 from gr_api.routers.auth import (
@@ -42,6 +45,11 @@ class _FakeConn:
 
     def cursor(self):
         return self._cursor
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncGenerator[None]:
+        yield
+        await self.commit()
 
     async def commit(self):
         self.committed = True
@@ -124,6 +132,7 @@ class TestLogin:
         # First query was user_auth; second was users.email fallback
         assert "user_auth" in cur.executed[0][0].lower()
         assert "from app.users" in cur.executed[1][0].lower()
+        assert all("is_guest = false" in sql.lower() for sql, _ in cur.executed[:2])
 
     def test_login_wrong_password(self) -> None:
         """Correct email but wrong password → Unauthorized (user_auth path)."""
@@ -453,6 +462,8 @@ class TestRefresh:
             [
                 {
                     "rt_id": "rt-uuid-1",
+                    "is_active": True,
+                    "is_guest": False,
                     "expires_at": future_expiry,
                     "user_id": "user-uuid-1",
                     "name": "Demo User",
@@ -460,9 +471,12 @@ class TestRefresh:
             ]
         )
         conn = _FakeConn(cur)
+        settings = load_api_settings()
 
         body = RefreshRequest(refresh_token="some-raw-refresh-token")
-        result = _run(refresh(body=body, db=conn, rid="rid-1", settings=load_api_settings()))
+        response = Response()
+        result = _run(refresh(body=body, db=conn, rid="r", settings=settings, response=response))
+        assert response.headers["Cache-Control"] == "no-store"
 
         assert result["code"] == 0
         data = result["data"]
@@ -477,6 +491,13 @@ class TestRefresh:
         import hashlib
 
         select_params = cur.executed[0][1]
+        assert conn.committed
+        assert "FOR UPDATE OF rt" in cur.executed[0][0]
+        assert data["user"]["is_guest"] is False
+        assert (
+            cur.executed[-1][1]["expire_seconds"]
+            == load_api_settings().web.jwt_refresh_expire_hours * 3600
+        )
         expected_hash = hashlib.sha256(b"some-raw-refresh-token").hexdigest()
         assert select_params["token_hash"] == expected_hash
 
@@ -490,10 +511,11 @@ class TestRefresh:
         """Token hash not found in DB → Unauthorized."""
         cur = _FakeCursor([None])  # SELECT returns nothing
         conn = _FakeConn(cur)
+        settings = load_api_settings()
 
         body = RefreshRequest(refresh_token="bogus-token")
         try:
-            _run(refresh(body=body, db=conn, rid="rid-1", settings=load_api_settings()))
+            _run(refresh(body=body, db=conn, rid="rid-1", settings=settings, response=Response()))
             raise AssertionError("expected Unauthorized")
         except Unauthorized as e:
             assert "invalid or expired" in e.message.lower()
@@ -505,6 +527,8 @@ class TestRefresh:
             [
                 {
                     "rt_id": "rt-uuid-1",
+                    "is_active": True,
+                    "is_guest": False,
                     "expires_at": past_expiry,
                     "user_id": "user-uuid-1",
                     "name": "Demo User",
@@ -512,22 +536,32 @@ class TestRefresh:
             ]
         )
         conn = _FakeConn(cur)
+        settings = load_api_settings()
 
         body = RefreshRequest(refresh_token="expired-token")
         try:
-            _run(refresh(body=body, db=conn, rid="rid-1", settings=load_api_settings()))
+            _run(refresh(body=body, db=conn, rid="rid-1", settings=settings, response=Response()))
             raise AssertionError("expected Unauthorized")
         except Unauthorized as e:
             assert "expired" in e.message.lower()
 
     def test_refresh_inactive_user(self) -> None:
-        """User is_active=FALSE → JOIN returns no row → Unauthorized."""
-        cur = _FakeCursor([None])  # JOIN fails due to is_active filter
+        """命中令牌但用户已被停用时应拒绝续期。"""
+        cur = _FakeCursor(
+            [
+                {
+                    "is_active": False,
+                    "is_guest": False,
+                    "expires_at": datetime(2099, 1, 1, tzinfo=tz.utc),
+                }
+            ]
+        )
         conn = _FakeConn(cur)
+        settings = load_api_settings()
 
         body = RefreshRequest(refresh_token="inactive-user-token")
         try:
-            _run(refresh(body=body, db=conn, rid="rid-1", settings=load_api_settings()))
+            _run(refresh(body=body, db=conn, rid="rid-1", settings=settings, response=Response()))
             raise AssertionError("expected Unauthorized")
         except Unauthorized as e:
             assert "invalid or expired" in e.message.lower()

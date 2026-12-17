@@ -29,6 +29,7 @@ from gr_api.logging_middleware import (
 from gr_api.metrics import render_metrics
 from gr_api.metrics_middleware import MetricsMiddleware
 from gr_api.middleware import SecurityHeadersMiddleware
+from gr_api.rate_limit import SlidingWindowRateLimiter
 from gr_api.response import register_exception_handlers
 from gr_api.routers import (
     admin_imports as admin_imports_router,
@@ -115,6 +116,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     )
 
     app.state.settings = settings
+    app.state.guest_rate_limiter = SlidingWindowRateLimiter(
+        limit=settings.web.guest_rate_limit_per_hour, window_seconds=3600.0
+    )
     app.state.task_queue = None
     if settings.worker.backend == "celery" and not settings.web.v1_diagnosis_only:
         from gr_api.worker.factory import make_celery_app
@@ -129,6 +133,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Retry-After", "X-Request-Id"],
     )
 
     # 统一为内层返回的响应添加安全头，包括 /health 和已处理的错误响应。

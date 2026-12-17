@@ -57,10 +57,25 @@ class WebConfig:
     allow_mock_auth: bool = False
     diagnosis_publications_enabled: bool = False
     v1_diagnosis_only: bool = False
+    allow_guest_auth: bool = False
+    guest_rate_limit_per_hour: int = 10
+    guest_refresh_expire_days: int = 45
+    trust_proxy_headers: bool = False
 
     @classmethod
     def from_env(cls, strict: bool, environ: Mapping[str, str] | None = None) -> WebConfig:
         source = os.environ if environ is None else environ
+
+        def positive_int(name: str, default: int) -> int:
+            try:
+                value = int(source.get(name, str(default)))
+            except (ValueError, TypeError):
+                value = 0
+            if value <= 0:
+                warn_config(f"{name} must be a positive integer", strict)
+                return default
+            return value
+
         host = source.get("WEB_HOST", "0.0.0.0") or "0.0.0.0"
         port_str = source.get("WEB_PORT", "8000")
         origins_str = source.get("WEB_CORS_ORIGINS", "http://localhost:5173") or ""
@@ -121,6 +136,14 @@ class WebConfig:
                 source.get("GETRICH_V1_DIAGNOSIS_ONLY"),
                 name="GETRICH_V1_DIAGNOSIS_ONLY",
             ),
+            allow_guest_auth=parse_bool(
+                source.get("GETRICH_ALLOW_GUEST_AUTH"), name="GETRICH_ALLOW_GUEST_AUTH"
+            ),
+            trust_proxy_headers=parse_bool(
+                source.get("GETRICH_TRUST_PROXY_HEADERS"), name="GETRICH_TRUST_PROXY_HEADERS"
+            ),
+            guest_rate_limit_per_hour=positive_int("GETRICH_GUEST_RATE_LIMIT_PER_HOUR", 10),
+            guest_refresh_expire_days=positive_int("GETRICH_GUEST_REFRESH_EXPIRE_DAYS", 45),
             allow_mock_auth=parse_bool(
                 source.get("GETRICH_ALLOW_MOCK_AUTH"), name="GETRICH_ALLOW_MOCK_AUTH"
             ),
@@ -204,6 +227,10 @@ def load_api_settings(environment: Environment | None = None) -> ApiSettings:
     env = environment if environment is not None else load_environment()
     app_env = env.values.get("APP_ENV", "dev").strip().lower()
     web = WebConfig.from_env(env.strict, env.values)
+    if web.allow_mock_auth and web.allow_guest_auth:
+        raise SettingsError(
+            "GETRICH_ALLOW_MOCK_AUTH and GETRICH_ALLOW_GUEST_AUTH cannot both be enabled"
+        )
     if web.allow_mock_auth and app_env != "dev":
         # 认证限制独立于 STRICT_MODE。
         raise SettingsError("GETRICH_ALLOW_MOCK_AUTH is only allowed when APP_ENV=dev")

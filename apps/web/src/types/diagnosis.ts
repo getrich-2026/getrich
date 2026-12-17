@@ -299,7 +299,7 @@ export interface ExposureMetrics {
   lookthrough_coverage: MetricValue<number>
 }
 
-// ==== 模块 B／C／D（一期均不可用，结构先照后端定义） ====
+// ==== 模块 B／C／D ====
 
 export interface InstrumentBeta {
   instrument_id: number
@@ -538,10 +538,23 @@ export interface SpecVersionList {
   items: SpecVersionInfo[]
 }
 
+export interface PairComparison {
+  before_plan_id: string
+  after_plan_id: string
+  deltas: Record<string, MetricValue<number>>
+  marginal_impact: MetricValue<number>
+  overlap_with_new: MetricValue<number>
+  intent_effect_gap: string[]
+}
+
+export interface ComparisonSection {
+  pairs: PairComparison[]
+}
+
 export interface DiagnosisResult extends SnapshotMeta {
   run_status: TerminalStatus
   plans: PlanResult[]
-  comparison: SectionResult<unknown>
+  comparison: SectionResult<ComparisonSection>
   disclosures: string[]
   data_quality: DataQualityReport
   /** 仅本地演示数据带此标记；服务端响应不需要返回。 */
@@ -686,9 +699,26 @@ export function metricValue<T>(m: MetricValue<T>): T | null {
   return m.status === 'unavailable' ? null : m.value
 }
 
+/** 主口径不可用时取首个有值的口径。全部不可用时保留原因。 */
+export function resolveMethodMetric<T>(m: MethodValues<T>) {
+  const primary = m.primary ? m.by_method[m.primary] : undefined
+  const available = primary && primary.status !== 'unavailable'
+    ? m.primary
+    : Object.keys(m.by_method).find(key => m.by_method[key].status !== 'unavailable')
+  const method = available ?? (primary ? m.primary : Object.keys(m.by_method)[0] ?? null)
+  return {
+    method,
+    metric: method ? m.by_method[method] : null,
+    isFallback: Boolean(available && available !== m.primary),
+  }
+}
+
+export function resolveCorrelationMatrix(block: CorrelationBlock) {
+  return resolveMethodMetric(block)
+}
+
 export function primaryMetric<T>(m: MethodValues<T>): MetricValue<T> | null {
-  if (m.primary && m.by_method[m.primary]) return m.by_method[m.primary]
-  return Object.values(m.by_method)[0] ?? null
+  return resolveMethodMetric(m).metric
 }
 
 export function singleOrPrimaryMetric<T>(m: MetricValue<T> | MethodValues<T>): MetricValue<T> | null {
@@ -717,6 +747,5 @@ export function highPairsFromMethod(
 }
 
 export function matrixFromBlock(block: CorrelationBlock, method?: string): MetricValue<CorrelationMatrix> | null {
-  const key = method ?? block.primary
-  return (key ? block.by_method[key] : undefined) ?? Object.values(block.by_method)[0] ?? null
+  return resolveCorrelationMatrix(method ? { ...block, primary: method } : block).metric
 }

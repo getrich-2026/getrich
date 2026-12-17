@@ -9,13 +9,13 @@
 | 环境 / 分支 | 迁移基线 | 发布契约与口径 | 模型准入与核心能力 | 运维入口 |
 |---|---|---|---|---|
 | **V1 线上准生产**（`v1.0.0`） | 57 条（`000`～`056`） | `diag-publication-v3`；`v1-model-20261031` | 7 项模型指标（基础 3 项 + RC/MRC/L3）+ SW2021 行业 + 年度 ROE；`calibrated=false`；前端独立冻结 | [V1 发布切换指南](v1-release-cutover.md) |
-| **V2 `dev` 分支** | 68 条（`000`～`067`） | `diag-publication-v4` + `pa12-universe-v2`；`v2-full-20261201`；`PAYLOAD_SCHEMA_VERSION="7.6"` | 12 项模型指标（新增 L4、16 维风格暴露、模型相关性）+ 调仓对比 + 全市场回放/同期基准对比/Beta + 盲点/画像 + 快照列表/软删除/分享撤销 + T10 埋点上报 | [V2 发布切换指南](v2-release-cutover.md) |
+| **V2 `dev` 分支** | 70 条（`000`～`069`） | `diag-publication-v4` + `pa12-universe-v2`；`v2-full-20261201`；`PAYLOAD_SCHEMA_VERSION="7.6"` | 12 项模型指标（新增 L4、16 维风格暴露、模型相关性）+ 调仓对比 + 全市场回放/同期基准对比/Beta + 盲点/画像 + 快照列表/软删除/分享撤销 + T10 埋点上报与内测游客隔离 | [V2 发布切换指南](v2-release-cutover.md) |
 
 ---
 
 ## 1. 端点总览与调用流程
 
-所有诊断端点统一挂载在 `/v1/diagnosis`（无 `/api` 段）。除 `GET /share/{token}/report` 按分享凭证访问外，**全部端点强制要求有效 JWT 登录**。
+所有诊断端点统一挂载在 `/v1/diagnosis`（无 `/api` 段）。除 `GET /share/{token}/report` 按分享凭证访问外，**全部端点要求有效 JWT，内测可使用游客凭证**。
 
 ```mermaid
 sequenceDiagram
@@ -23,7 +23,7 @@ sequenceDiagram
     participant Auth as /v1/auth
     participant Diag as /v1/diagnosis
 
-    Client->>Auth: POST /login (获取 access_token / refresh_token)
+    Client->>Auth: POST /login 或内测 POST /guest (获取令牌对)
     Client->>Diag: GET /options (查最新日期、版本与准入指标)
     opt 持仓录入辅助
         Client->>Diag: GET /instruments/search?q=600519
@@ -31,9 +31,11 @@ sequenceDiagram
     Client->>Diag: POST /snapshots (UUIDv4 Idempotency-Key)
     Diag-->>Client: 201 新建 / 200 幂等重放 (含 snapshot_id 与 links)
 
-    par 读取同一次同步计算的终态
-        Client->>Diag: GET /snapshots/{id}/result (全量结构化指标)
-        Client->>Diag: GET /snapshots/{id}/report (裁剪报告 / ?detail=holdings)
+    Client->>Diag: GET /snapshots/{id}/result (全量结构化指标)
+    opt 用户提交成功后首次展示报告
+        Client->>Diag: GET /snapshots/{id}/report?user_level=pro
+    end
+    opt 按需读取数据质量
         Client->>Diag: GET /snapshots/{id}/data-quality (降级与披露)
     end
 
@@ -68,10 +70,26 @@ sequenceDiagram
 
 ## 2. 认证、信封与快速调用
 
+### 无登录内测与 T10
+
+`POST /v1/auth/guest` 无需请求体。启用后返回 `200`，标准信封的 `data` 包含 `access_token`、`refresh_token`、`token_type=bearer` 和 `user.{id,name,is_guest}`。游客没有密码登录凭据，签发不产生注册或登录事件。签发和续期成功均返回 `Cache-Control: no-store`。
+
+| 条件 | 新建游客 | 现有游客 JWT 与续期 |
+|---|---|---|
+| 开关开启 | 每 IP 每小时默认 10 次，超限返回 429 和 `Retry-After` 秒数 | 活跃游客可用诊断和 `POST /v1/telemetry/events`，其他账号权限返回 403 |
+| 开关关闭（默认） | 403 | 401 |
+| 账号停用 | 不影响新账号的开关规则 | 401 |
+
+游客刷新凭证默认 45 天，正式账号默认 168 小时。每次成功续期会撤销该账号原有刷新凭证，同一旧凭证并发续期只有一次成功。浏览器并发请求共用一次恢复，收到 401 最多重放一次，保留请求体与原幂等键。网络异常、超时或 503 时保留凭证。仅游客续期明确失效且仍在内测模式时允许重新建游客，正式账号须重新登录。清除浏览器存储或更换设备会产生新的游客身份。
+
+工作台按会话去重上报 `diagnosis.entry_viewed`、`diagnosis.input_started`。主动提交后的 `succeeded` 或 `partially_succeeded` 首次展示时，按快照调用一次 `/report` 记录查看。调仓两方案共享一次查看，失败不阻断 `/result`。仅开发模式下显式设置 `VITE_DIAGNOSIS_MOCK=1` 可使用本地演示，跳过真实游客和埋点请求。
+
+`uv run gr-telemetry report --days 30` 默认排除内部账号和游客。内测加 `--include-guests`，内部账号另用 `--include-internal`。JSON 中 `excluded_internal_users` 先计内部排除数，`excluded_guest_users` 仅计其余账号中额外排除的游客，`include_guests=true` 时为零。两项均按全库当前标记统计。匿名 `diagnosis.share_viewed` 按分享者的两项标记过滤，归属缺失保留，事件的 `user_id` 仍为空，不计分享者复访。
+
 ### 认证与安全边界
 
 - **登录与续期**：调用 `POST /v1/auth/login` 获取 `access_token`（放入 `Authorization: Bearer <TOKEN>`）；续期调用 `POST /v1/auth/refresh` 提交 `{"refresh_token": "..."}`，成功后前端**同时替换**新 `access_token` 与轮换后的 `refresh_token`。
-- **账号状态**。每个携带 Bearer 的受保护请求在验签和校验用户 UUID 后，通过独立短连接查询一次 `app.users.is_active`，归还连接后再读取业务数据。空 Bearer、无效令牌、账号不存在或停用均返回 `401 unauthorized`。停用提交后，新进入认证的请求立即被拒绝，已通过认证的请求可完成。重新启用后，尚未过期的访问令牌仍可使用。
+- **账号状态**。每个携带 Bearer 的受保护请求在验签和校验用户 UUID 后，通过独立短连接一次查询 `app.users` 的 `is_active` 与 `is_guest`，归还连接后再读取业务数据。空 Bearer、无效令牌、账号不存在或停用均返回 `401 unauthorized`。停用提交后，新进入认证的请求立即被拒绝，已通过认证的请求可完成。重新启用后，尚未过期的访问令牌仍可使用。
 - **SSE 开流前认证**。`GET /snapshots/{id}/stream` 在发送事件前完成校验。认证失败返回 JSON `401`，认证服务不可用返回 JSON `503`。已建立的流不会因停用强制断开，重连时重新校验。
 - **分享与撤销**。`GET /share/{token}/report` 只校验分享凭证并要求目标快照未被软删除，即使附带失效或停用账号的 JWT 也不查询用户状态。停用不会自动撤销已发出的分享链接。如需一并撤销，请在停用前由所有者调用受登录保护的 `DELETE /share/{token}` 或 `DELETE /snapshots/{id}`。
 - **历史快照软删除与隐私边界（`DELETE /snapshots/{id}`）**：
@@ -154,8 +172,12 @@ curl --fail-with-body --silent --show-error \
 | `B.annual_variance` | 年化小数方差 | **不做百分比转换**；库内 `pct2_annual` 除 `10000` 还原年化方差，仅除 `252` 一次得日方差 |
 | `B.volatility.by_method.forward` / `daily_prediction_volatility` | 小数波动率 | 展示百分比乘 `100` |
 | `B.risk_contribution` / `risk_contribution_ratio` / `marginal_risk_contribution` | 年化波动率贡献 / 占比 / 边际贡献 | 设 $\sigma=\sqrt{w^\top \Sigma w}$，则 $RC_i = w_i(\Sigma w)_i/\sigma$，**$\sum RC_i = \sigma$（不是方差）**；$L_3 = 1/\sum (RC_i/\sigma)^2$，有负贡献时不可直读为独立股数 |
+| `B.l4_effective_count` / `l4_market_source_share` / `l4_largest_source` | 数值 / 小数占比 / 来源对象 | L4 衡量正交风险源方差集中度，数值越大不代表越分散。最大来源读取 `value.share`，分别标明正交因子和个股特质源 |
+| `B.risk_contribution_ratio` / `C.return_attribution` / `D.style_exposure` | 带符号百分比 / 带符号百分比 / 带符号数值 | 保留负值，不对正值重新归一化。风格暴露不乘 100，不补维度。不可用时显示原因 |
+| `C.replay.value` | 日期与小数份额 | `truncated_at` 是最后可靠净值日，配合 `termination_reason` 展示。未买入预留现金读取 `unexecuted[].amount_share`，持股比例还受应收分红影响 |
+| `comparison.value.pairs[]` | 后减前 | 权重、波动率、回撤和 `marginal_impact` 用百分点，HHI、L2～L4 和 Beta 用数值差，`overlap_with_new` 用带符号余弦相似度。仅展示已有的 `intent_effect_gap` |
 | `C.period_comparison`（V2，`7.6`） | 小数累计收益与百分点差 | 统计窗 $[S, E]$ 内组合 `NAV(E)/NAV(S)-1` 对照全收益基准 $\prod_{S<d\le E}(1+r_d)-1$；基准缺失或失配时仍独立展示组合净值与回撤 |
-| `D.correlation` / `avg_pairwise_correlation` | 相关系数（`[-1, 1]`） | 矩阵轴按 `instrument_ids` 对齐，不做百分比转换 |
+| `D.correlation` / `avg_pairwise_correlation` | 相关系数（`[-1, 1]`） | 矩阵轴按 `instrument_ids` 对齐，不做百分比转换。矩阵、均值和高相关对共用同一方法，主口径不可用时标注历史口径 |
 | `data_quality.plans[]` | 覆盖率小数 + `issues[]` | `issues[].paths` 指向结果 JSON 路径；`forced_disclosures` 必须原样展示 |
 
 ### 专题端点要点
@@ -192,7 +214,7 @@ flowchart TD
 | 状态码 | 典型触发场景 | 客户端处理建议 |
 |---|---|---|
 | `202` | 预留异步处理中（含 `/stream` 读到 `pending`/`running`），带 `Retry-After: 1` | 仅遇到 `pending`/`running` 时按 `Retry-After` 轮询 `/result`；遇任意终态即停 |
-| `401` | 未登录、令牌无效或账号不可用 | 访问令牌过期时尝试续期，续期也返回 `401` 时停止重试并退出登录 |
+| `401` | 未登录、令牌无效或账号不可用 | 访问令牌过期先续期。续期也返回 `401` 时清除失效令牌，正式账号须重新登录，内测游客可重新申请 |
 | `403` | 访问他人快照、重算或撤销他人分享 | 提示无权限 |
 | `404` | 快照或分享 token 不存在、分享已撤销（`share token revoked`） | 停止重试 |
 | `409` | 同幂等键异体；或重算所依赖的原发布版本已失效（`BASE_DATA_VERSION_UNAVAILABLE`） | 换新幂等键；或基于最新数据新建快照（旧快照仍可读） |

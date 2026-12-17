@@ -1,25 +1,20 @@
-/* 持仓诊断报告：直接消费 plans[].section_a/b/c/d。
- *
- * 页面布局保持不变；仅按 Apifox 2.0.0 更新字段路径和三态结构。
- * 回放、市值、PB 等线上可选扩展存在时渲染，缺省时不伪造数据。
- */
-
+/** 持仓诊断报告按方案展示三态指标，数据与口径均取自快照。 */
 import { Fragment } from 'react'
 import type {
   DiagnosisResult,
   DrawdownDetail,
   MetricValue,
+  PlanResult,
+  RiskSourceShare,
   SectionResult,
   TopNItem,
 } from '@/types/diagnosis'
 import {
-  highPairsFromMethod,
-  matrixFromBlock,
+  resolveCorrelationMatrix,
   metricValue,
   pickTopN,
-  primaryMetric,
+  resolveMethodMetric,
   sectionValue,
-  singleOrPrimaryMetric,
 } from '@/types/diagnosis'
 import PortfolioEquityChart from './PortfolioEquityChart'
 
@@ -191,6 +186,40 @@ function DistBars({ title, m, labelMap }: {
   )
 }
 
+function signed(value: number, format: (x: number) => string = num) {
+  return (value > 0 ? '+' : '') + format(value)
+}
+
+/** 条形长度相对最大绝对值缩放，数值始终保留原始口径与符号。 */
+function SignedBars({ title, m, format, labels }: {
+  title: string
+  m: MetricValue<Record<string, number>>
+  format: (x: number) => string
+  labels?: Record<string, string>
+}) {
+  const rows = m.status === 'unavailable' ? [] : Object.entries(m.value)
+  const scale = Math.max(0, ...rows.map(([, value]) => Math.abs(value)))
+  return (
+    <div className="min-w-0 text-xs">
+      <h4 className="mb-2 font-semibold">{title} <DegradedBadge metric={m} /></h4>
+      {m.status === 'unavailable' ? <p>不可用：{m.reason}</p> : !rows.length && <p>无数据</p>}
+      {rows.map(([key, value]) => (
+        <div key={key} className="grid items-center gap-2 py-1" style={{ gridTemplateColumns: 'minmax(70px, 1fr) 2fr minmax(68px, auto)' }}>
+          <span className="break-words">{labels?.[key] ?? key}</span>
+          <div className="relative h-2 rounded-sm bg-[var(--gr-border-light)]">
+            <div className="absolute inset-y-0 left-1/2 w-px bg-slate-400" />
+            <div className="absolute h-full rounded-sm" style={{
+              width: (scale ? Math.abs(value) / scale * 50 : 0) + '%',
+              ...(value < 0 ? { right: '50%', background: '#3B82F6' } : { left: '50%', background: '#E8473F' }),
+            }} />
+          </div>
+          <span className="text-right font-semibold tabular-nums">{signed(value, format)}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function corrColor(value: number): string {
   if (value >= 0) return `rgba(232, 71, 63, ${0.12 + Math.min(1, value) * 0.75})`
   return `rgba(59, 130, 246, ${0.12 + Math.min(1, -value) * 0.75})`
@@ -270,6 +299,83 @@ function drawdownMetric(m: MetricValue<number | DrawdownDetail>): MetricValue<nu
   return { ...m, value: typeof m.value === 'number' ? m.value : m.value.value }
 }
 
+const level = { low: '低', medium: '中', high: '高' }
+
+function PlanSummary({ plan, result }: { plan: PlanResult; result: DiagnosisResult }) {
+  const warnings = { unresolved: '未识别', duplicate: '重复，已合并', zero_weight: '零权重' }
+  const disclosures = result.data_quality.plans.find(item => item.plan_id === plan.plan_id)?.forced_disclosures
+  return (
+    <div className="space-y-1 text-xs leading-5">
+      <p className="font-semibold">
+        {plan.plan_id === 'before' ? '调整前' : plan.plan_id === 'after' ? '调整后' : plan.label || '当前持仓'}
+        {' · '}计算覆盖率 {pct(plan.input.calculation_coverage_ratio, 2)}
+      </p>
+      {plan.run_status === 'failed' && (
+        <div className="text-[var(--gr-red)]" role="alert">
+          方案计算失败 · {plan.error?.message}（{plan.error?.code}）
+          {plan.error?.issues.map((issue, index) => <p key={`${issue.path}-${index}`}>{issue.path} {issue.message}</p>)}
+        </div>
+      )}
+      {plan.input.holdings.map(row => row.status !== 'resolved' && (
+        <p key={row.input_index}>
+          第 {row.input_index + 1} 行 · {row.input_symbol} {row.name} · {warnings[row.status]}
+        </p>
+      ))}
+      {disclosures?.map(text => <p className="text-amber-800" key={text}>{text}</p>)}
+    </div>
+  )
+}
+
+function Profile({ plan }: { plan: PlanResult }) {
+  const profile = sectionValue(plan.profile)
+  const hits = sectionValue(plan.blindspots)
+  return (
+    <div className="mt-4 grid gap-5 border-t border-[var(--gr-border-light)] pt-4 text-xs leading-6 sm:grid-cols-2">
+      <div>
+        <h3 className="mb-1 font-semibold">组合画像</h3>
+        {profile ? (
+          <>
+            <p><strong className="mr-3 text-base">{profile.label}</strong>置信度 {level[profile.confidence]}</p>
+            <ul className="list-disc pl-4">
+              {profile.top_findings.slice(0, 3).map(text => <li key={text}>{text}</li>)}
+            </ul>
+          </>
+        ) : <SectionPlaceholder section={plan.profile} />}
+      </div>
+      <div>
+        <h3 className="mb-1 font-semibold">持仓盲点</h3>
+        {hits ? (
+          <>
+            {hits.filter(hit => hit.status === 'triggered').map(hit => (
+              <p key={hit.detector}>
+                <strong className="mr-2 text-amber-800">{hit.severity && level[hit.severity]}风险</strong>
+                {hit.message}
+              </p>
+            ))}
+            <p className="text-[var(--gr-text-tertiary)]">
+              未触发 {hits.filter(hit => hit.status === 'not_triggered').length} 项 · 不可用 {hits.filter(hit => hit.status === 'unavailable').length} 项
+            </p>
+          </>
+        ) : <SectionPlaceholder section={plan.blindspots} />}
+      </div>
+    </div>
+  )
+}
+
+function LargestSource({ m, nameOf }: { m: MetricValue<RiskSourceShare>; nameOf: (id: number) => string }) {
+  if (m.status === 'unavailable') return <MetricStat label="最大风险源占比" m={m} />
+  const source = m.value
+  const label = source.kind === 'factor'
+    ? '正交因子源（对应 ' + source.factor_code + '）'
+    : '个股特质源 · ' + (source.instrument_id === null ? '未知标的' : nameOf(source.instrument_id))
+  return <MetricStat label="最大风险源占比" m={{ ...m, value: source.share }} fmt={pct} sub={label} />
+}
+
+function methodLabel(method: string | null, fallback: boolean) {
+  if (method === 'historical') return fallback ? '历史口径（模型口径不可用）' : '历史口径'
+  return method === 'forward' ? '模型口径' : method ?? '口径不可用'
+}
+
 export default function DiagnosisReport({ result, planId }: {
   result: DiagnosisResult
   planId?: string
@@ -289,11 +395,21 @@ export default function DiagnosisReport({ result, planId }: {
   )
   const drawdown = history ? metricValue(history.max_drawdown) : null
   const replay = history?.replay ? metricValue(history.replay) : null
-  const highPairs = structure ? highPairsFromMethod(structure.high_correlation_pairs) : []
-  const matrix = structure ? matrixFromBlock(structure.correlation) : null
+  const volatility = risk && resolveMethodMetric(risk.volatility)
+  // 用矩阵选定的同一方法读取均值和高相关对，缺失时不可混用另一口径。
+  const selection = structure && resolveCorrelationMatrix(structure.correlation)
+  const matrix = selection?.metric
+  const method = selection?.method
+  const average = method && structure ? structure.avg_pairwise_correlation.by_method[method] : null
+  const pairs = method && structure ? structure.high_correlation_pairs.by_method[method] : null
+  const highPairs = pairs ? metricValue(pairs) : null
 
   return (
     <div className="fade-in">
+      <Card>
+        <PlanSummary plan={plan} result={result} />
+        {plan.run_status !== 'failed' && <Profile plan={plan} />}
+      </Card>
       <SectionTitle no="SECTION 1" title="你实际持有的是什么（成分透视）" sub="集中度 + 行业 / 市值 / 估值分布" />
       <Card>
         {exposure ? (
@@ -310,15 +426,16 @@ export default function DiagnosisReport({ result, planId }: {
             <div style={{
               display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(280px,1fr))', gap: 18,
             }}>
-              <DistBars title="行业分布" m={exposure.industry_distribution} labelMap={exposure.industry_labels} />
+              <DistBars title="行业分布" m={exposure.industry_distribution} labelMap={{ ...exposure.industry_labels, unclassified: '未分类' }} />
               {exposure.mktcap_distribution && (
                 <DistBars title="市值分布" m={exposure.mktcap_distribution} labelMap={MKTCAP_LABELS} />
               )}
               {exposure.pb_distribution && (
                 <DistBars title="估值分布（PB）" m={exposure.pb_distribution} labelMap={PB_LABELS} />
               )}
-              <DistBars title="资产类别" m={exposure.asset_category_distribution} />
-              {structure?.style_exposure && <DistBars title="风格分布" m={structure.style_exposure} />}
+              <DistBars title="资产类别" m={exposure.asset_category_distribution} labelMap={{
+                equity: '股票', etf: 'ETF', fund: '基金', cash: '现金', unclassified: '未分类',
+              }} />
             </div>
           </>
         ) : <SectionPlaceholder section={plan.section_a} />}
@@ -341,7 +458,7 @@ export default function DiagnosisReport({ result, planId }: {
         )}
       </Card>
 
-      <SectionTitle no="SECTION 2" title="分散度真相" sub="L1–L4 有效持仓数 + 两两相关性" />
+      <SectionTitle no="SECTION 2" title="分散度与相关性" sub="L4 衡量正交风险源方差集中度，数值越大不代表越分散。" />
       <Card>
         <div style={{
           display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',
@@ -350,26 +467,29 @@ export default function DiagnosisReport({ result, planId }: {
           <MetricStat label="L1 名义持仓数" m={sectionMetric(plan.section_a, (value) => value.l1_count)} fmt={(x) => num(x, 0)} sub="我买了多少只" />
           <MetricStat label="L2 权重有效数" m={sectionMetric(plan.section_a, (value) => value.l2_effective_count)} sub="权重是否过于集中" />
           <MetricStat label="L3 风险有效数" m={sectionMetric(plan.section_b, (value) => value.l3_effective_count)} sub="真正有几只在决定风险" />
-          <MetricStat label="L4 独立风险源" m={sectionMetric(plan.section_b, (value) => value.l4_effective_count)} sub="实际押注了几个独立风险" />
+          <MetricStat label="L4 风险源方差集中度" m={sectionMetric(plan.section_b, (value) => value.l4_effective_count)} />
+          <MetricStat label="市场源占比" m={sectionMetric(plan.section_b, value => value.l4_market_source_share)} fmt={pct} />
+          <LargestSource m={sectionMetric(plan.section_b, value => value.l4_largest_source)} nameOf={nameOf} />
         </div>
         {structure ? (
           <>
             <div style={{
               display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 10, marginBottom: 16,
             }}>
-              <MetricStat label="平均两两相关性" m={singleOrPrimaryMetric(structure.avg_pairwise_correlation)} sub="伪分散检测输入" />
+              <MetricStat label="平均两两相关性" m={average} sub={selection ? methodLabel(selection.method, selection.isFallback) : undefined} />
             </div>
             {matrix?.status === 'unavailable' ? (
               <div style={{ fontSize: 11, color: 'var(--gr-text-tertiary)' }}>相关矩阵不可用：{matrix.reason}</div>
             ) : matrix ? (
               <div>
                 <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--gr-text-secondary)', marginBottom: 8, display: 'flex', gap: 6, alignItems: 'center' }}>
-                  相关矩阵（{structure.correlation.primary ?? '默认口径'}）<DegradedBadge metric={matrix} />
+                  相关矩阵（{methodLabel(method ?? null, !!selection?.isFallback)}）<DegradedBadge metric={matrix} />
                 </div>
                 <CorrHeatmap matrix={matrix.value} nameOf={nameOf} />
               </div>
             ) : null}
-            {highPairs.length > 0 && (
+            {pairs?.status === 'unavailable' && <p className="text-xs">高相关持仓对不可用：{pairs.reason}</p>}
+            {highPairs && highPairs.length > 0 && (
               <div style={{ marginTop: 12, fontSize: 11, color: 'var(--gr-text-secondary)', lineHeight: 1.8 }}>
                 <b>高相关持仓对：</b>
                 {highPairs.map((pair) => (
@@ -390,7 +510,7 @@ export default function DiagnosisReport({ result, planId }: {
             display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',
             gap: 10, marginBottom: 16,
           }}>
-            <MetricStat label="年化波动率" m={primaryMetric(risk.volatility)} fmt={(x) => pct(x)} />
+            <MetricStat label="年化波动率" m={volatility?.metric} fmt={pct} sub={volatility ? methodLabel(volatility.method, volatility.isFallback) : undefined} />
           </div>
         ) : <div style={{ marginBottom: 12 }}><SectionPlaceholder section={plan.section_b} /></div>}
         {history ? (
@@ -410,23 +530,22 @@ export default function DiagnosisReport({ result, planId }: {
             <MetricStat label="CVaR 95%" m={history.cvar} fmt={(x) => pct(x, 2)} sub="尾部均值" />
           </div>
         ) : <SectionPlaceholder section={plan.section_c} />}
-        {replay && <PortfolioEquityChart replay={replay} />}
-        {risk && risk.risk_contribution.status !== 'unavailable' && (
-          <div style={{ marginTop: 14 }}>
-            <DistBars title="风险贡献占比（谁真正贡献风险，而非谁权重大）" m={risk.risk_contribution} labelMap={instrumentLabels} />
-          </div>
-        )}
-        {history && history.return_attribution.status !== 'unavailable' && (
-          <div style={{ marginTop: 14 }}><DistBars title="收益归因（基准 vs 超额）" m={history.return_attribution} /></div>
-        )}
+        {replay && <PortfolioEquityChart replay={replay} nameOf={nameOf} />}
+        {history?.replay.status === 'unavailable' && <p className="my-3 text-xs">回放不可用：{history.replay.reason}</p>}
+        <div className="mt-4 grid gap-5 md:grid-cols-2">
+          {risk && <SignedBars title="风险贡献占比" m={risk.risk_contribution_ratio} labels={instrumentLabels} format={pct} />}
+          {history && <SignedBars title="收益归因" m={history.return_attribution} format={pct} />}
+        </div>
       </Card>
 
       <SectionTitle no="SECTION 4" title="风格与暴露" sub="组合整体的风格押注与隐藏敞口" />
       <Card>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(280px,1fr))', gap: 18 }}>
-          {exposure?.mktcap_distribution && <DistBars title="市值分布" m={exposure.mktcap_distribution} labelMap={MKTCAP_LABELS} />}
-          {exposure?.pb_distribution && <DistBars title="估值分布（PB）" m={exposure.pb_distribution} labelMap={PB_LABELS} />}
-          {structure?.style_exposure && <DistBars title="风格分布" m={structure.style_exposure} />}
+          <SignedBars
+            title="风格暴露"
+            m={sectionMetric(plan.section_d, (value) => value.style_exposure)}
+            format={num}
+          />
           <div>
             <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--gr-text-secondary)', marginBottom: 8 }}>隐藏敞口（共同因子解释度）</div>
             {(() => {
@@ -452,8 +571,113 @@ export default function DiagnosisReport({ result, planId }: {
         fontSize: 10, color: 'var(--gr-text-tertiary)', lineHeight: 1.8,
       }}>
         <div>数据版本 {result.data_fingerprint} · 口径 {result.spec_version} · 数据截至 {result.as_of_date}{result.mock ? ' · 演示数据' : ''}</div>
-        {result.disclosures.map((disclosure) => <div key={disclosure}>{disclosure}</div>)}
+        {[...new Set([...result.disclosures, ...result.data_quality.forced_disclosures])].map((disclosure) => <div key={disclosure}>{disclosure}</div>)}
       </div>
     </div>
+  )
+}
+
+// 与后端 comparison.py 同口径。模型差值必须对应 forward，不能换成历史值。
+function comparisonValues(plan: PlanResult) {
+  const a = sectionValue(plan.section_a)
+  const b = sectionValue(plan.section_b)
+  const c = sectionValue(plan.section_c)
+  const d = sectionValue(plan.section_d)
+  const top = a && metricValue(a.topn)
+  const industry = a && metricValue(a.max_industry)
+  const values: Record<string, number | null | undefined> = {
+    top1: top && pickTopN(top, 1)?.weight,
+    top3: top && pickTopN(top, 3)?.weight,
+    top5: top && pickTopN(top, 5)?.weight,
+    max_industry: industry?.weight,
+    hhi: a && metricValue(a.hhi),
+    l1_count: a && metricValue(a.l1_count),
+    l2_effective_count: a && metricValue(a.l2_effective_count),
+    l3_effective_count: b && metricValue(b.l3_effective_count),
+    l4_effective_count: b && metricValue(b.l4_effective_count),
+    l4_market_source_share: b && metricValue(b.l4_market_source_share),
+    volatility: b?.volatility.by_method.forward && metricValue(b.volatility.by_method.forward),
+    daily_prediction_volatility: b?.daily_prediction_volatility && metricValue(b.daily_prediction_volatility),
+    avg_pairwise_correlation: d?.avg_pairwise_correlation.by_method.forward && metricValue(d.avg_pairwise_correlation.by_method.forward),
+    max_drawdown: c && metricValue(c.max_drawdown)?.value,
+    current_drawdown: c && metricValue(c.current_drawdown),
+    portfolio_beta: c && metricValue(c.portfolio_beta),
+  }
+  return values
+}
+
+const comparisonMetrics: Record<string, [string, 'ratio' | 'number']> = {
+  top1: ['第一大持仓占比', 'ratio'],
+  top3: ['前三大持仓占比', 'ratio'],
+  top5: ['前五大持仓占比', 'ratio'],
+  max_industry: ['最大行业占比', 'ratio'],
+  hhi: ['HHI 集中度', 'number'],
+  l1_count: ['L1 名义持仓数', 'number'],
+  l2_effective_count: ['L2 权重有效数', 'number'],
+  l3_effective_count: ['L3 风险有效数', 'number'],
+  l4_effective_count: ['L4 风险源方差集中度', 'number'],
+  l4_market_source_share: ['市场源占比', 'ratio'],
+  volatility: ['模型年化波动率', 'ratio'],
+  daily_prediction_volatility: ['预测日波动率', 'ratio'],
+  avg_pairwise_correlation: ['模型平均相关性', 'number'],
+  max_drawdown: ['最大回撤', 'ratio'],
+  current_drawdown: ['当前回撤', 'ratio'],
+  portfolio_beta: ['组合 Beta', 'number'],
+}
+
+const points = (x: number) => signed(x, v => (v * 100).toFixed(2) + ' 个百分点')
+
+export function ComparisonCard({ result }: { result: DiagnosisResult }) {
+  const comparison = sectionValue(result.comparison)
+  return (
+    <Card style={{ marginBottom: 16 }}>
+      <h3 className="mb-3 text-sm font-bold">调整前 vs 调整后</h3>
+      {result.plans.filter(plan => plan.plan_id === 'before').map(plan => (
+        <PlanSummary key={plan.plan_id} plan={plan} result={result} />
+      ))}
+      {!comparison && <SectionPlaceholder section={result.comparison} />}
+      {comparison?.pairs.map(pair => {
+        const before = result.plans.find(plan => plan.plan_id === pair.before_plan_id)
+        const after = result.plans.find(plan => plan.plan_id === pair.after_plan_id)
+        if (!before || !after) return <p key={pair.after_plan_id}>缺少对比方案数据</p>
+        const left = comparisonValues(before)
+        const right = comparisonValues(after)
+        return (
+          <div key={pair.before_plan_id + '/' + pair.after_plan_id}>
+            <div className="my-4 overflow-x-auto">
+              <table className="w-full min-w-[460px] text-right text-xs leading-5 tabular-nums">
+                <thead className="text-[var(--gr-text-tertiary)]">
+                  <tr><th className="text-left">指标</th><th>调整前</th><th>调整后</th><th>变化（后减前）</th></tr>
+                </thead>
+                <tbody>
+                  {Object.entries(pair.deltas).map(([key, metric]) => {
+                    const [label, unit] = comparisonMetrics[key] ?? [key, 'number']
+                    const format = (value: number | null | undefined) => value == null
+                      ? '—' : unit === 'ratio' ? pct(value, 2) : num(value, 3)
+                    return (
+                      <tr key={key} className="border-t border-[var(--gr-border-light)]">
+                        <th className="py-2 text-left font-medium">{label}</th>
+                        <td>{format(left[key])}</td>
+                        <td>{format(right[key])}</td>
+                        <td className="max-w-[220px] py-2">
+                          {metric.status === 'unavailable' ? metric.reason : (
+                            <><DegradedBadge metric={metric} /> {unit === 'ratio' ? points(metric.value) : signed(metric.value, format)}</>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <MetricStat label="边际波动影响（一阶估算）" m={pair.marginal_impact} fmt={points} />
+              <MetricStat label="新增持仓与原组合的因子暴露余弦相似度" m={pair.overlap_with_new} fmt={value => signed(value)} />
+            </div>
+            {pair.intent_effect_gap.map(text => <p className="mt-2 text-xs" key={text}>{text}</p>)}
+          </div>
+        )
+      })}
+    </Card>
   )
 }
