@@ -278,19 +278,43 @@ const PB_LABELS: Record<string, string> = {
   '2_4': '均衡(2≤PB<4)',
   '4_8': '成长(4≤PB<8)',
   ge_8: '高成长(PB≥8)',
-  non_positive: '亏损(PB≤0)',
+  non_positive: 'PB 非正(PB≤0)',
   missing_or_invalid: '数据缺失',
 }
 
-/** 同时支持 Apifox 的 topn 数值和线上的 TopNItem[]。 */
-function topThreeMetric(m: MetricValue<number | TopNItem[]>): MetricValue<number> {
-  if (m.status === 'unavailable') return m
-  if (typeof m.value === 'number') return { ...m, value: m.value }
+const COVERAGE_LABELS: Record<string, string> = {
+  symbol_resolution: '代码解析',
+  input: '输入解析',
+  industry: '行业',
+  category: '分类',
+  mktcap: '市值',
+  pb: '估值(PB)',
+  risk_model: '风险模型',
+}
+
+const PUBLICATION_LABELS: Record<'available' | 'invalidated' | 'unpublished', string> = {
+  available: '已发布有效',
+  invalidated: '已失效',
+  unpublished: '未发布',
+}
+
+/** 同时支持 Apifox 的 topn 数值和线上的 TopNItem[]，并保留 actual_count 避免单只误导。 */
+function topThreeDetail(m: MetricValue<number | TopNItem[]>): {
+  metric: MetricValue<number>
+  sub?: string
+} {
+  if (m.status === 'unavailable') return { metric: m }
+  if (typeof m.value === 'number') return { metric: { ...m, value: m.value } }
   const top3 = pickTopN(m.value, 3)
   if (!top3) {
-    return { status: 'unavailable', reason_code: 'data_not_validated', reason: '前 3 大持仓指标缺失' }
+    return {
+      metric: { status: 'unavailable', reason_code: 'data_not_validated', reason: '前 3 大持仓指标缺失' },
+    }
   }
-  return { ...m, value: top3.weight }
+  return {
+    metric: { ...m, value: top3.weight },
+    sub: top3.actual_count < top3.n ? `实际仅 ${top3.actual_count} 只有效持仓` : undefined,
+  }
 }
 
 /** 同时支持 Apifox 的最大回撤数值和线上的回撤详情。 */
@@ -301,15 +325,69 @@ function drawdownMetric(m: MetricValue<number | DrawdownDetail>): MetricValue<nu
 
 const level = { low: '低', medium: '中', high: '高' }
 
-function PlanSummary({ plan, result }: { plan: PlanResult; result: DiagnosisResult }) {
+function PlanSummary({
+  plan,
+  result,
+  showPublicationAlert = true,
+}: {
+  plan: PlanResult
+  result: DiagnosisResult
+  showPublicationAlert?: boolean
+}) {
   const warnings = { unresolved: '未识别', duplicate: '重复，已合并', zero_weight: '零权重' }
-  const disclosures = result.data_quality.plans.find(item => item.plan_id === plan.plan_id)?.forced_disclosures
+  const planQuality = result.data_quality.plans.find(item => item.plan_id === plan.plan_id)
+  const disclosures = planQuality?.forced_disclosures ?? []
+  const groupedIssues = Array.from(
+    (planQuality?.issues ?? []).reduce((map, issue) => {
+      const text = issue.reason.trim() || issue.code
+      const key = `${issue.code}::${text}`
+      const existing = map.get(key)
+      if (existing) {
+        existing.count += Math.max(1, issue.paths.length)
+      } else {
+        map.set(key, { code: issue.code, text, count: Math.max(1, issue.paths.length) })
+      }
+      return map
+    }, new Map<string, { code: string; text: string; count: number }>()).values(),
+  )
+  // symbol_resolution 已在标题行以「代码解析覆盖率」展示，分项列表不再重复。
+  const coverageEntries = Object.entries(planQuality?.coverage_summary ?? {}).filter(
+    ([key]) => key !== 'symbol_resolution',
+  )
+  const risk = sectionValue(plan.section_b)
+  const missingRiskHoldings = risk?.model_coverage?.missing ?? []
+  const exposure = sectionValue(plan.section_a)
+  const factsMap = exposure ? metricValue(exposure.instrument_facts) : null
+  const laggedFacts = factsMap
+    ? Object.values(factsMap).filter(item => item.valuation_date && item.valuation_date < result.as_of_date)
+    : []
+  const earliestValDate = laggedFacts.length > 0
+    ? laggedFacts.map(item => item.valuation_date as string).sort()[0]
+    : null
+  const publication = result.publication
+
   return (
-    <div className="space-y-1 text-xs leading-5">
+    <div className="space-y-1.5 text-xs leading-5">
       <p className="font-semibold">
         {plan.plan_id === 'before' ? '调整前' : plan.plan_id === 'after' ? '调整后' : plan.label || '当前持仓'}
-        {' · '}计算覆盖率 {pct(plan.input.calculation_coverage_ratio, 2)}
+        {' · '}代码解析覆盖率 {pct(plan.input.calculation_coverage_ratio, 2)}
       </p>
+      {showPublicationAlert && publication && publication.status !== 'available' && (
+        <div className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-[var(--gr-red)]" role="alert">
+          数据发布状态：{PUBLICATION_LABELS[publication.status]}
+          {publication.invalidation_reasons.length > 0 && `（${publication.invalidation_reasons.join('；')}）`}
+        </div>
+      )}
+      {coverageEntries.length > 0 && (
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-[var(--gr-text-secondary)]">
+          <span>分项数据覆盖：</span>
+          {coverageEntries.map(([key, ratio]) => (
+            <span key={key} className={ratio < 0.9999 ? 'font-semibold text-amber-800' : undefined}>
+              {COVERAGE_LABELS[key] ?? key} {pct(ratio, 1)}
+            </span>
+          ))}
+        </div>
+      )}
       {plan.run_status === 'failed' && (
         <div className="text-[var(--gr-red)]" role="alert">
           方案计算失败 · {plan.error?.message}（{plan.error?.code}）
@@ -321,7 +399,37 @@ function PlanSummary({ plan, result }: { plan: PlanResult; result: DiagnosisResu
           第 {row.input_index + 1} 行 · {row.input_symbol} {row.name} · {warnings[row.status]}
         </p>
       ))}
-      {disclosures?.map(text => <p className="text-amber-800" key={text}>{text}</p>)}
+      {disclosures.map(text => <p className="text-amber-800" key={text}>{text}</p>)}
+      {groupedIssues.length > 0 && (
+        <div className="rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-amber-900">
+          <div className="font-semibold">数据质量与口径提示（{groupedIssues.length} 项）</div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+            {groupedIssues.map((issue, index) => (
+              <li key={`${issue.code}-${index}`}>
+                {issue.text}
+                {issue.count > 1 && <span className="ml-1 text-[10px] opacity-80">（涉及 {issue.count} 项指标）</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {earliestValDate && !groupedIssues.some(issue => issue.code === 'valuation_lagged') && (
+        <p className="text-amber-800">
+          部分持仓估值日期早于诊断日 {result.as_of_date}（最早为 {earliestValDate}）。
+        </p>
+      )}
+      {missingRiskHoldings.length > 0 && (
+        <div className="rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-amber-900">
+          <div className="font-semibold">风险模型缺失标的（{missingRiskHoldings.length} 只）</div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+            {missingRiskHoldings.map((item, index) => (
+              <li key={`${item.symbol}-${index}`}>
+                {item.symbol}（权重 {pct(Number(item.weight) || 0, 1)}）：{item.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   )
 }
@@ -376,9 +484,14 @@ function methodLabel(method: string | null, fallback: boolean) {
   return method === 'forward' ? '模型口径' : method ?? '口径不可用'
 }
 
-export default function DiagnosisReport({ result, planId }: {
+export default function DiagnosisReport({
+  result,
+  planId,
+  showPublicationAlert = true,
+}: {
   result: DiagnosisResult
   planId?: string
+  showPublicationAlert?: boolean
 }) {
   const plan = result.plans.find((item) => item.plan_id === planId) ?? result.plans[0]
   if (!plan) return <Card>后端未返回可展示的诊断方案。</Card>
@@ -395,7 +508,24 @@ export default function DiagnosisReport({ result, planId }: {
   )
   const drawdown = history ? metricValue(history.max_drawdown) : null
   const replay = history?.replay ? metricValue(history.replay) : null
+  const periodComparison = history?.period_comparison ? metricValue(history.period_comparison) : null
   const volatility = risk && resolveMethodMetric(risk.volatility)
+  const top3 = exposure ? topThreeDetail(exposure.topn) : null
+  const hasNegativeRiskContrib = Boolean(
+    risk
+    && risk.risk_contribution_ratio.status !== 'unavailable'
+    && Object.values(risk.risk_contribution_ratio.value).some((v) => v < 0),
+  )
+  const betaWindow = history?.portfolio_beta.window_actual
+    ?? history?.portfolio_beta.window_target
+    ?? result.options.stats_window
+  const betaBenchmark = periodComparison?.benchmark_name
+    ?? periodComparison?.benchmark_symbol
+    ?? (result.options.benchmark_instrument_id != null ? `基准 #${result.options.benchmark_instrument_id}` : null)
+  const betaSub = [
+    betaBenchmark ? `对照 ${betaBenchmark}` : null,
+    betaWindow ? `${betaWindow.start} ~ ${betaWindow.end}` : null,
+  ].filter(Boolean).join(' · ') || undefined
   // 用矩阵选定的同一方法读取均值和高相关对，缺失时不可混用另一口径。
   const selection = structure && resolveCorrelationMatrix(structure.correlation)
   const matrix = selection?.metric
@@ -407,7 +537,7 @@ export default function DiagnosisReport({ result, planId }: {
   return (
     <div className="fade-in">
       <Card>
-        <PlanSummary plan={plan} result={result} />
+        <PlanSummary plan={plan} result={result} showPublicationAlert={showPublicationAlert} />
         {plan.run_status !== 'failed' && <Profile plan={plan} />}
       </Card>
       <SectionTitle no="SECTION 1" title="你实际持有的是什么（成分透视）" sub="集中度 + 行业 / 市值 / 估值分布" />
@@ -418,7 +548,7 @@ export default function DiagnosisReport({ result, planId }: {
               display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',
               gap: 10, marginBottom: 16,
             }}>
-              <MetricStat label="前 3 大占比" m={topThreeMetric(exposure.topn)} fmt={(x) => pct(x)} />
+              <MetricStat label="前 3 大占比" m={top3?.metric} fmt={(x) => pct(x)} sub={top3?.sub} />
               <MetricStat label="HHI 集中度" m={exposure.hhi} fmt={(x) => num(x, 3)} />
               <MetricStat label="名义持仓数 L1" m={exposure.l1_count} fmt={(x) => num(x, 0)} />
               <MetricStat label="权重有效持仓数 L2" m={exposure.l2_effective_count} />
@@ -466,7 +596,11 @@ export default function DiagnosisReport({ result, planId }: {
         }}>
           <MetricStat label="L1 名义持仓数" m={sectionMetric(plan.section_a, (value) => value.l1_count)} fmt={(x) => num(x, 0)} sub="我买了多少只" />
           <MetricStat label="L2 权重有效数" m={sectionMetric(plan.section_a, (value) => value.l2_effective_count)} sub="权重是否过于集中" />
-          <MetricStat label="L3 风险有效数" m={sectionMetric(plan.section_b, (value) => value.l3_effective_count)} sub="真正有几只在决定风险" />
+          <MetricStat
+            label="L3 风险有效数"
+            m={sectionMetric(plan.section_b, (value) => value.l3_effective_count)}
+            sub={hasNegativeRiskContrib ? '含负风险贡献（风险抵消），L3 可小于 1' : '真正有几只在决定风险'}
+          />
           <MetricStat label="L4 风险源方差集中度" m={sectionMetric(plan.section_b, (value) => value.l4_effective_count)} />
           <MetricStat label="市场源占比" m={sectionMetric(plan.section_b, value => value.l4_market_source_share)} fmt={pct} />
           <LargestSource m={sectionMetric(plan.section_b, value => value.l4_largest_source)} nameOf={nameOf} />
@@ -518,7 +652,7 @@ export default function DiagnosisReport({ result, planId }: {
             display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',
             gap: 10, marginBottom: 4,
           }}>
-            <MetricStat label="组合 Beta" m={history.portfolio_beta} />
+            <MetricStat label="组合 Beta" m={history.portfolio_beta} sub={betaSub} />
             <MetricStat
               label="最大回撤"
               m={drawdownMetric(history.max_drawdown)}

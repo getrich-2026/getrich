@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useIsMutating, useMutation, useQuery } from '@tanstack/react-query'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import axios from 'axios'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Search, X, ClipboardPaste, Sparkles, GitCompareArrows, PieChart, Trash2 } from 'lucide-react'
-import { diagnosisMock, ensureSession } from '@/api/auth'
+import { allowGuest, diagnosisMock, ensureSession, ReauthRequiredError, switchToGuestSession } from '@/api/auth'
 import { trackDiagnosis } from '@/api/telemetry'
 import { formatApiError, recordReportView, runDiagnosis, searchSymbols } from '@/api/diagnosis'
 import type {
@@ -26,6 +27,47 @@ interface BatchFeedback {
 }
 
 type Mode = 'diagnose' | 'rebalance'
+
+const SessionSwitchContext = createContext<() => void>(() => {})
+
+function isUnrecoverableSnapshotError(error: unknown): boolean {
+  if (error instanceof ReauthRequiredError) return true
+  if (axios.isAxiosError(error)) {
+    const status = error.response?.status
+    return status === 403 || status === 404
+  }
+  return false
+}
+
+/* 显式退出旧版/正式账号并切换为内测游客（不静默自动降级） */
+function SwitchGuestAction({ error, onSwitched }: { error: unknown; onSwitched?: () => void }) {
+  const queryClient = useQueryClient()
+  const notifySwitched = useContext(SessionSwitchContext)
+  const switchMut = useMutation({
+    mutationFn: switchToGuestSession,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['diagnosis-session'] })
+      void queryClient.invalidateQueries({ queryKey: ['diagnosis-symbol-search'] })
+      notifySwitched()
+      onSwitched?.()
+    },
+  })
+  if (!allowGuest || !(error instanceof ReauthRequiredError)) return null
+  return (
+    <span className="ml-2 inline-flex items-center gap-2">
+      <button
+        type="button"
+        className="underline font-semibold cursor-pointer"
+        disabled={switchMut.isPending}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => switchMut.mutate()}
+      >
+        {switchMut.isPending ? '正在切换内测游客…' : '退出旧账号，改用内测游客继续'}
+      </button>
+      {switchMut.isError && <span>（{formatApiError(switchMut.error)}）</span>}
+    </span>
+  )
+}
 
 /* 离线 mock 提示徽标 */
 function MockBadge() {
@@ -167,7 +209,12 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
               </button>
             )
           })}
-          {!waiting && error && <p role="alert" className="p-3 text-xs text-red-700">搜索失败，{formatApiError(error)}</p>}
+          {!waiting && error && (
+            <p role="alert" className="p-3 text-xs text-red-700">
+              搜索失败，{formatApiError(error)}
+              <SwitchGuestAction error={error} />
+            </p>
+          )}
           {!waiting && !error && suggestions.length === 0 && !isFetching && (
             <div style={{ padding: '10px 12px', fontSize: 11, color: 'var(--gr-text-tertiary)' }}>
               未找到匹配标的，请核对沪深 A 股代码或简称
@@ -299,7 +346,12 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
               {batchRunning ? '识别中…' : '识别并加入（等权）'}
             </button>
           </div>
-          {batch.error && <p role="alert" className="text-xs text-red-700">本次未导入，{formatApiError(batch.error)}</p>}
+          {batch.error && (
+            <p role="alert" className="text-xs text-red-700">
+              本次未导入，{formatApiError(batch.error)}
+              <SwitchGuestAction error={batch.error} onSwitched={() => batch.reset()} />
+            </p>
+          )}
           {batchFeedback.length > 0 && (
             <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
               {batchFeedback.map((f, index) => (
@@ -454,43 +506,51 @@ export default function PortfolioDiagnosisPage() {
   const busy = useIsMutating({ mutationKey: ['diagnosis'] }) > 0
   const [mode, setMode] = useState<Mode>('diagnose')
   const [holdings, setHoldings] = useState<HoldingRow[]>([])
+  const [sessionEpoch, setSessionEpoch] = useState(0)
+  const notifySessionSwitched = () => setSessionEpoch((v) => v + 1)
 
   return (
-    <div style={{ width: '100%', maxWidth: 960, margin: '0 auto', padding: '28px 24px 80px' }}>
-      <div style={{ marginBottom: 16 }}>
-        <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--gr-text)', margin: '0 0 6px' }}>
-          持仓工作台
-        </h1>
-        <p style={{ fontSize: 12, color: 'var(--gr-text-tertiary)', margin: 0 }}>
-          查看持仓分布与风险来源，比较调仓前后的变化。
-        </p>
-      </div>
+    <SessionSwitchContext.Provider value={notifySessionSwitched}>
+      <div style={{ width: '100%', maxWidth: 960, margin: '0 auto', padding: '28px 24px 80px' }}>
+        <div style={{ marginBottom: 16 }}>
+          <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--gr-text)', margin: '0 0 6px' }}>
+            持仓工作台
+          </h1>
+          <p style={{ fontSize: 12, color: 'var(--gr-text-tertiary)', margin: 0 }}>
+            查看持仓分布与风险来源，比较调仓前后的变化。
+          </p>
+        </div>
 
-      {session.error && <p role="alert" className="my-4 text-sm text-red-700">
-        {formatApiError(session.error)}
-        <button className="ml-3 underline" disabled={session.isFetching} onClick={() => void session.refetch()}>重试</button>
-      </p>}
-      {!diagnosisMock && session.isPending && <p role="status" className="mb-4 text-sm">正在建立会话…</p>}
-      <fieldset disabled={busy || (!diagnosisMock && !session.isSuccess)} className="min-w-0">
-        <ModeSwitch mode={mode} onChange={setMode} />
-        {mode === 'diagnose' ? (
-          <DiagnoseMode holdings={holdings} setHoldings={setHoldings} />
-        ) : (
-          <RebalanceMode holdings={holdings} setHoldings={setHoldings} />
-        )}
-      </fieldset>
-    </div>
+        {session.error && <p role="alert" className="my-4 text-sm text-red-700">
+          {formatApiError(session.error)}
+          <button className="ml-3 underline" disabled={session.isFetching} onClick={() => void session.refetch()}>重试</button>
+          <SwitchGuestAction error={session.error} onSwitched={() => void session.refetch()} />
+        </p>}
+        {!diagnosisMock && session.isPending && <p role="status" className="mb-4 text-sm">正在建立会话…</p>}
+        <fieldset disabled={busy || (!diagnosisMock && !session.isSuccess)} className="min-w-0">
+          <ModeSwitch mode={mode} onChange={setMode} />
+          {mode === 'diagnose' ? (
+            <DiagnoseMode holdings={holdings} setHoldings={setHoldings} sessionEpoch={sessionEpoch} />
+          ) : (
+            <RebalanceMode holdings={holdings} setHoldings={setHoldings} sessionEpoch={sessionEpoch} />
+          )}
+        </fieldset>
+      </div>
+    </SessionSwitchContext.Provider>
   )
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    Mode 1 · 持仓诊断
    ═══════════════════════════════════════════════════════════════════════════ */
-function DiagnoseMode({ holdings, setHoldings }: {
+function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
   holdings: HoldingRow[]
   setHoldings: (rows: HoldingRow[]) => void
+  sessionEpoch: number
 }) {
   const [result, setResult] = useState<DiagnosisResult | null>(null)
+  const [pendingSnapshot, setPendingSnapshot] = useState<{ id: string; epoch: number } | null>(null)
+  const pendingSnapshotId = pendingSnapshot?.epoch === sessionEpoch ? pendingSnapshot.id : null
   const [unresolvedSymbols, setUnresolvedSymbols] = useState<string[]>([])
   const resultsRef = useRef<HTMLDivElement>(null)
 
@@ -498,12 +558,26 @@ function DiagnoseMode({ holdings, setHoldings }: {
     onMutate: () => setResult(null),
     mutationKey: ['diagnosis'],
     networkMode: 'always',
-    mutationFn: runDiagnosis,
+    mutationFn: (req: SnapshotRequest) =>
+      runDiagnosis(req, {
+        existingSnapshotId: pendingSnapshotId ?? undefined,
+        onAccepted: (id) => setPendingSnapshot({ id, epoch: sessionEpoch }),
+      }),
     onSuccess: (data) => {
+      setPendingSnapshot(null)
       setResult(data)
       setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100)
     },
+    onError: (error) => {
+      if (isUnrecoverableSnapshotError(error)) setPendingSnapshot(null)
+    },
   })
+
+  useEffect(() => {
+    if (sessionEpoch > 0) diagnoseMut.reset()
+    // 身份切换后清除旧报错；pendingSnapshotId 通过 epoch 匹配自动失效。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionEpoch])
 
   const run = () => {
     const items = toHoldingItems(holdings)
@@ -532,7 +606,9 @@ function DiagnoseMode({ holdings, setHoldings }: {
     onSuccess: (rows) => {
       setHoldings(rows)
       setUnresolvedSymbols([])
+      setPendingSnapshot(null)
       setResult(null)
+      diagnoseMut.reset()
     },
   })
   const exampleLoading = example.isPending
@@ -570,8 +646,17 @@ function DiagnoseMode({ holdings, setHoldings }: {
           </div>
         </div>
 
-        {example.error && <p role="alert" className="text-xs text-red-700">示例加载失败，{formatApiError(example.error)}</p>}
-        <HoldingsEditor rows={holdings} onChange={(rows) => { setHoldings(rows); setResult(null) }} onUnresolved={setUnresolvedSymbols} />
+        {example.error && (
+          <p role="alert" className="text-xs text-red-700">
+            示例加载失败，{formatApiError(example.error)}
+            <SwitchGuestAction error={example.error} onSwitched={() => example.reset()} />
+          </p>
+        )}
+        <HoldingsEditor
+          rows={holdings}
+          onChange={(rows) => { setHoldings(rows); setPendingSnapshot(null); setResult(null); diagnoseMut.reset() }}
+          onUnresolved={setUnresolvedSymbols}
+        />
       </div>
 
       <button
@@ -588,11 +673,25 @@ function DiagnoseMode({ holdings, setHoldings }: {
         }}
       >
         <Sparkles size={15} style={{ verticalAlign: -2, marginRight: 6 }} />
-        {diagnoseMut.isPending ? '正在计算诊断…' : '开始持仓诊断'}
+        {diagnoseMut.isPending
+          ? (pendingSnapshotId ? '正在重试读取诊断结果…' : '正在计算诊断…')
+          : (pendingSnapshotId ? '重试读取诊断结果' : '开始持仓诊断')}
       </button>
       {diagnoseMut.isError && (
-        <p style={{ fontSize: 11, color: 'var(--gr-red)', marginTop: 8 }}>
-          诊断失败：{formatApiError(diagnoseMut.error)}
+        <p role="alert" style={{ fontSize: 11, color: 'var(--gr-red)', marginTop: 8 }}>
+          {pendingSnapshotId
+            ? `诊断任务已创建，但读取结果失败：${formatApiError(diagnoseMut.error)}（点击上方按钮可直接重试读取，不会重复提交）`
+            : `诊断失败：${formatApiError(diagnoseMut.error)}`}
+          {pendingSnapshotId && (
+            <button
+              type="button"
+              className="ml-2 underline cursor-pointer"
+              onClick={() => { setPendingSnapshot(null); diagnoseMut.reset() }}
+            >
+              放弃旧任务并重新提交
+            </button>
+          )}
+          <SwitchGuestAction error={diagnoseMut.error} onSwitched={() => { setPendingSnapshot(null); diagnoseMut.reset() }} />
         </p>
       )}
 
@@ -643,12 +742,15 @@ function DiagnoseMode({ holdings, setHoldings }: {
 /* ═══════════════════════════════════════════════════════════════════════════
    Mode 2 · 调仓推演（before/after 两 plan，契约 intent 自动判定）
    ═══════════════════════════════════════════════════════════════════════════ */
-function RebalanceMode({ holdings, setHoldings }: {
+function RebalanceMode({ holdings, setHoldings, sessionEpoch }: {
   holdings: HoldingRow[]
   setHoldings: (rows: HoldingRow[]) => void
+  sessionEpoch: number
 }) {
   const [after, setAfter] = useState<HoldingRow[] | null>(null) // null = 尚未复制
   const [result, setResult] = useState<DiagnosisResult | null>(null)
+  const [pendingSnapshot, setPendingSnapshot] = useState<{ id: string; epoch: number } | null>(null)
+  const pendingSnapshotId = pendingSnapshot?.epoch === sessionEpoch ? pendingSnapshot.id : null
 
   const afterRows = after ?? holdings
 
@@ -672,10 +774,24 @@ function RebalanceMode({ holdings, setHoldings }: {
         // 后端实测：只调权重走 amount；持仓集合有增删才走 holding。
         intent: sameHoldingSet ? 'rebalance_amount' : 'rebalance_holding',
       }
-      return runDiagnosis(req)
+      return runDiagnosis(req, {
+        existingSnapshotId: pendingSnapshotId ?? undefined,
+        onAccepted: (id) => setPendingSnapshot({ id, epoch: sessionEpoch }),
+      })
     },
-    onSuccess: setResult,
+    onSuccess: (data) => {
+      setPendingSnapshot(null)
+      setResult(data)
+    },
+    onError: (error) => {
+      if (isUnrecoverableSnapshotError(error)) setPendingSnapshot(null)
+    },
   })
+
+  useEffect(() => {
+    if (sessionEpoch > 0) compareMut.reset()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionEpoch])
 
   const validBefore = holdings.filter((h) => h.weight > 0).length
   const validAfter = afterRows.filter((h) => h.weight > 0).length
@@ -723,7 +839,10 @@ function RebalanceMode({ holdings, setHoldings }: {
           </div>
         )}
         <div style={{ marginTop: 12 }}>
-          <HoldingsEditor rows={holdings} onChange={(rows) => { setHoldings(rows); setAfter(null); setResult(null) }} />
+          <HoldingsEditor
+            rows={holdings}
+            onChange={(rows) => { setHoldings(rows); setAfter(null); setPendingSnapshot(null); setResult(null); compareMut.reset() }}
+          />
         </div>
       </div>
 
@@ -740,7 +859,10 @@ function RebalanceMode({ holdings, setHoldings }: {
             默认复制当前持仓，在此基础上增删改
           </span>
         </div>
-        <HoldingsEditor rows={afterRows} onChange={(rows) => { setAfter(rows); setResult(null) }} />
+        <HoldingsEditor
+          rows={afterRows}
+          onChange={(rows) => { setAfter(rows); setPendingSnapshot(null); setResult(null); compareMut.reset() }}
+        />
       </div>
 
       <button
@@ -756,11 +878,25 @@ function RebalanceMode({ holdings, setHoldings }: {
         }}
       >
         <GitCompareArrows size={15} style={{ verticalAlign: -2, marginRight: 6 }} />
-        {compareMut.isPending ? '推演计算中…' : '运行调仓推演'}
+        {compareMut.isPending
+          ? (pendingSnapshotId ? '正在重试读取推演结果…' : '推演计算中…')
+          : (pendingSnapshotId ? '重试读取推演结果' : '运行调仓推演')}
       </button>
       {compareMut.isError && (
-        <p style={{ fontSize: 11, color: 'var(--gr-red)', marginTop: 8 }}>
-          推演失败：{formatApiError(compareMut.error)}
+        <p role="alert" style={{ fontSize: 11, color: 'var(--gr-red)', marginTop: 8 }}>
+          {pendingSnapshotId
+            ? `推演任务已创建，但读取结果失败：${formatApiError(compareMut.error)}（点击上方按钮可直接重试读取，不会重复提交）`
+            : `推演失败：${formatApiError(compareMut.error)}`}
+          {pendingSnapshotId && (
+            <button
+              type="button"
+              className="ml-2 underline cursor-pointer"
+              onClick={() => { setPendingSnapshot(null); compareMut.reset() }}
+            >
+              放弃旧任务并重新提交
+            </button>
+          )}
+          <SwitchGuestAction error={compareMut.error} onSwitched={() => { setPendingSnapshot(null); compareMut.reset() }} />
         </p>
       )}
 
@@ -770,7 +906,7 @@ function RebalanceMode({ holdings, setHoldings }: {
           <ReportView result={result} />
           <ComparisonCard result={result} />
           <h2 className="mt-5 font-bold">调整后组合 · 诊断报告</h2>
-          <DiagnosisReport result={result} planId="after" />
+          <DiagnosisReport result={result} planId="after" showPublicationAlert={false} />
         </div>
       )}
     </div>

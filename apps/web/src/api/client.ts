@@ -4,7 +4,7 @@ import { apiOptions, demoUserId, diagnosisMock, ensureSession, recoverSession, t
 
 const client = axios.create(apiOptions)
 
-type SessionConfig = AxiosRequestConfig & { _tokenVersion?: number; _retried?: boolean }
+type SessionConfig = AxiosRequestConfig & { _tokenVersion?: number; _token?: string; _retried?: boolean }
 
 client.interceptors.request.use(async (config) => {
   if (config.url?.startsWith('/diagnosis/') || config.url === '/telemetry/events') {
@@ -13,6 +13,7 @@ client.interceptors.request.use(async (config) => {
   const sessionConfig: SessionConfig = config
   sessionConfig._tokenVersion = tokenVersion
   const token = localStorage.getItem('token')
+  sessionConfig._token = token ?? undefined
   if (!demoUserId && token) config.headers.Authorization = `Bearer ${token}`
   if (demoUserId && !config.headers['X-User-Id']) config.headers['X-User-Id'] = demoUserId
   return config
@@ -39,8 +40,10 @@ client.interceptors.response.use(
     const config: SessionConfig | undefined = error.config
     if (!config || config._retried || config._tokenVersion === undefined) throw error
     config._retried = true
-    if (tokenVersion <= config._tokenVersion || !localStorage.getItem('token')) {
-      await recoverSession()
+    const latestToken = localStorage.getItem('token')
+    const tokenChanged = !!latestToken && (!config._token || latestToken !== config._token)
+    if (!tokenChanged) {
+      await recoverSession(config._token)
     }
     // 重新经过请求拦截器更新 Bearer，沿用序列化后的请求体和幂等键。
     return client.request(config)

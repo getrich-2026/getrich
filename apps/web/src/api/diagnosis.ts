@@ -92,12 +92,24 @@ export async function getDiagnosisResult(snapshotId: string): Promise<DiagnosisR
   throw new Error('诊断仍在计算中，请稍后重新打开结果')
 }
 
-export async function runDiagnosis(req: SnapshotRequest): Promise<DiagnosisResult> {
+export interface RunDiagnosisOptions {
+  /** 已有成功创建的快照时直接重试读取结果，不再重复提交创建快照。 */
+  existingSnapshotId?: string
+  /** 快照创建成功后立即回调，便于调用方在结果读取失败时保留 snapshot_id。 */
+  onAccepted?: (snapshotId: string) => void
+}
+
+export async function runDiagnosis(
+  req: SnapshotRequest,
+  options?: RunDiagnosisOptions,
+): Promise<DiagnosisResult> {
   if (import.meta.env.DEV && diagnosisMock) {
     return (await import('@/mocks/diagnosisMock')).mockDiagnosisSnapshot(req)
   }
-  const accepted = await postDiagnosisSnapshot(req)
-  return getDiagnosisResult(accepted.snapshot_id)
+  const snapshotId = options?.existingSnapshotId
+    ?? (await postDiagnosisSnapshot(req)).snapshot_id
+  if (!options?.existingSnapshotId) options?.onAccepted?.(snapshotId)
+  return getDiagnosisResult(snapshotId)
 }
 
 export async function searchSymbols(keyword?: string): Promise<SymbolSuggestion[]> {
@@ -117,10 +129,15 @@ export function getDiagnosisReport(snapshotId: string, userLevel: UserLevel = 'p
 }
 
 const viewed = new Set<string>()
+const inFlight = new Set<string>()
 
 export function recordReportView(result: DiagnosisResult) {
-  if (diagnosisMock || result.mock || viewed.has(result.snapshot_id)) return
+  const id = result.snapshot_id
+  if (diagnosisMock || result.mock || viewed.has(id) || inFlight.has(id)) return
   if (result.run_status !== 'succeeded' && result.run_status !== 'partially_succeeded') return
-  viewed.add(result.snapshot_id)
-  void getDiagnosisReport(result.snapshot_id).catch(() => console.warn('Diagnosis report view failed'))
+  inFlight.add(id)
+  void getDiagnosisReport(id)
+    .then(() => { viewed.add(id) })
+    .catch(() => console.warn('Diagnosis report view failed'))
+    .finally(() => { inFlight.delete(id) })
 }
