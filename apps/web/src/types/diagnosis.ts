@@ -544,6 +544,8 @@ export interface DiagnosisResult extends SnapshotMeta {
   comparison: SectionResult<unknown>
   disclosures: string[]
   data_quality: DataQualityReport
+  /** 仅本地演示数据带此标记；服务端响应不需要返回。 */
+  mock?: boolean
 }
 
 // ==== 报告（§7.3.4） ====
@@ -656,4 +658,65 @@ export interface PublishedOptionsResponse {
   published_at: string
   available_options: Record<string, unknown>
   declared_metrics: string[]
+}
+
+// ==== 持仓编辑器搜索与本地演示扩展 ====
+
+export interface SymbolSuggestion {
+  instrument_id: number
+  symbol: string
+  code?: string
+  name: string
+  exchange: string
+  asset_type: string | null
+  pinyin?: string | null
+  industry?: string | null
+  mktcap?: number | null
+  pb?: number | null
+  close?: number | null
+}
+
+// ==== 诊断报告共用的安全取值 helper ====
+
+export function sectionValue<T>(sec: SectionResult<T>): T | null {
+  return sec.status === 'ready' ? sec.value : null
+}
+
+export function metricValue<T>(m: MetricValue<T>): T | null {
+  return m.status === 'unavailable' ? null : m.value
+}
+
+export function primaryMetric<T>(m: MethodValues<T>): MetricValue<T> | null {
+  if (m.primary && m.by_method[m.primary]) return m.by_method[m.primary]
+  return Object.values(m.by_method)[0] ?? null
+}
+
+export function singleOrPrimaryMetric<T>(m: MetricValue<T> | MethodValues<T>): MetricValue<T> | null {
+  return 'by_method' in m ? primaryMetric(m) : m
+}
+
+export function pickTopN(items: TopNItem[], n: 1 | 3 | 5): TopNItem | undefined {
+  return items.find(item => item.n === n)
+}
+
+export function drawdownFromReplay(replay: ReplaySeries): number[] {
+  const out: number[] = []
+  let peak = -Infinity
+  for (const value of replay.nav) {
+    if (value > peak) peak = value
+    out.push(peak > 0 ? value / peak - 1 : 0)
+  }
+  return out
+}
+
+export function highPairsFromMethod(
+  m: MetricValue<HighCorrelationPair[]> | MethodValues<HighCorrelationPair[]>,
+): HighCorrelationPair[] {
+  const metric = singleOrPrimaryMetric(m)
+  return metric ? metricValue(metric) ?? [] : []
+}
+
+export function matrixFromBlock(block: CorrelationBlock, method?: string): MetricValue<CorrelationMatrix> | null {
+  const key = method ?? block.primary
+  return (key ? block.by_method[key] : undefined) ?? Object.values(block.by_method)[0] ?? null
 }
