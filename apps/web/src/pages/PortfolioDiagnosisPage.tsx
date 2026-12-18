@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Search, X, ClipboardPaste, Sparkles, GitCompareArrows, PieChart, Trash2 } from 'lucide-react'
@@ -104,12 +104,14 @@ const cardStyle: React.CSSProperties = {
 }
 
 function bestMatch(token: string, list: SymbolSuggestion[]) {
-  const key = token.toUpperCase()
+  const key = token.trim().toUpperCase()
+  const normalizedSymbol = key.replace(/^(SH|SZ)(\d{6})$/, '$2.$1')
   const exact = list.filter(({ symbol, name }) =>
-    symbol.toUpperCase() === key || symbol.split('.')[0] === key || name === token,
+    symbol.toUpperCase() === normalizedSymbol ||
+    symbol.split('.')[0].toUpperCase() === normalizedSymbol ||
+    name.trim().toUpperCase() === key,
   )
-  if (exact.length === 1) return exact[0]
-  return list.length === 1 ? list[0] : null
+  return exact.length === 1 ? exact[0] : null
 }
 
 function newHolding({ instrument_id, symbol, name }: SymbolSuggestion): HoldingRow {
@@ -171,7 +173,7 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
         }}
         onFocus={() => setDropOpen(true)}
         onBlur={() => setTimeout(() => setDropOpen(false), 150)}
-        placeholder={placeholder ?? '搜索代码 / 简称，如 600519、茅台'}
+        placeholder={placeholder ?? '搜索代码 / 简称 / 拼音缩写，如 600519、茅台、gzmt'}
         style={{ ...inputStyle, width: '100%', paddingLeft: 30, boxSizing: 'border-box' }}
       />
       {dropOpen && keyword.trim().length > 0 && (
@@ -217,7 +219,7 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
           )}
           {!waiting && !error && suggestions.length === 0 && !isFetching && (
             <div style={{ padding: '10px 12px', fontSize: 11, color: 'var(--gr-text-tertiary)' }}>
-              未找到匹配标的，请核对沪深 A 股代码或简称
+              未找到匹配标的，请核对沪深 A 股代码、简称或拼音缩写
             </div>
           )}
           {(waiting || isFetching) && (
@@ -232,15 +234,38 @@ function SymbolSearch({ onAdd, exclude, placeholder }: {
 /* ═══════════════════════════════════════════════════════════════════════════
    持仓编辑器：搜索添加 + 批量导入 + 权重表
    ═══════════════════════════════════════════════════════════════════════════ */
-function HoldingsEditor({ rows, onChange, onUnresolved }: {
+function BatchNotice({ feedback, onClear }: { feedback: BatchFeedback[]; onClear?: () => void }) {
+  const skipped = feedback.filter((f) => f.status === 'unknown' || f.status === 'ambiguous')
+  if (!skipped.length) return null
+  return (
+    <div role="status" style={{
+      margin: '14px 0', borderRadius: 10, padding: '10px 14px',
+      background: 'var(--gr-orange-light)', border: '1px solid #FDE68A',
+      fontSize: 11, color: '#92400E', overflowWrap: 'anywhere',
+    }}>
+      {skipped.map(({ token, status }, index) => (
+        <div key={`${token}-${index}`}>
+          「{token}」{status === 'unknown' ? '未能识别，已跳过' : '需手工确认，已跳过，请在搜索框中选择标的'}
+        </div>
+      ))}
+      {onClear && <button type="button" className="mt-1 underline cursor-pointer" onClick={onClear}>清空提示</button>}
+    </div>
+  )
+}
+
+function HoldingsEditor({ rows, onChange, feedbackState }: {
   rows: HoldingRow[]
   onChange: (rows: HoldingRow[]) => void
-  onUnresolved?: (symbols: string[]) => void
+  feedbackState?: [BatchFeedback[], (feedback: BatchFeedback[]) => void]
 }) {
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchText, setBatchText] = useState('')
-  const [batchFeedback, setBatchFeedback] = useState<BatchFeedback[]>([])
+  // 诊断页与结果区共用反馈，调仓前后的编辑器各自保留反馈。
+  const localFeedback = useState<BatchFeedback[]>([])
+  const [batchFeedback, setBatchFeedback] = feedbackState ?? localFeedback
   const [limitError, setLimitError] = useState('')
+  const rowsRef = useRef(rows)
+  useLayoutEffect(() => { rowsRef.current = rows }, [rows])
 
   const selected = useMemo(() => new Set(rows.map((r) => r.symbol)), [rows])
   const totalWeight = rows.reduce((s, r) => s + r.weight, 0)
@@ -269,13 +294,21 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
       if (tokens.length + rows.length > 100) {
         throw new Error('每个方案最多 100 行，已有持仓、重复项和零权重行均计入上限')
       }
-      const feedback: BatchFeedback[] = []
-      const next = [...rows]
+      const resolved = []
       for (const token of tokens) {
         const matches = await searchSymbols(token)
-        const hit = bestMatch(token, matches)
+        resolved.push({ token, hit: bestMatch(token, matches), hasMatches: matches.length > 0 })
+      }
+      return resolved
+    },
+    onSuccess: (resolved) => {
+      // 识别期间可能增删持仓或修改权重，只在完成时合并到最新持仓。
+      const current = rowsRef.current
+      const next = [...current]
+      const feedback: BatchFeedback[] = []
+      for (const { token, hit, hasMatches } of resolved) {
         if (!hit) {
-          feedback.push({ token, status: matches.length ? 'ambiguous' : 'unknown' })
+          feedback.push({ token, status: hasMatches ? 'ambiguous' : 'unknown' })
         } else if (next.some((r) => r.symbol === hit.symbol)) {
           feedback.push({ token, status: 'duplicate', name: hit.name })
         } else {
@@ -283,15 +316,13 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
           feedback.push({ token, status: 'added', name: hit.name })
         }
       }
-      return { next, feedback }
-    },
-    onSuccess: ({ next, feedback }) => {
-      onChange(next)
+      if (next.length > 100) throw new Error('合并后超过 100 行，请先移除部分持仓')
+      if (next.length > current.length) onChange(next)
       setBatchFeedback(feedback)
-      onUnresolved?.(feedback.filter((f) => f.status === 'unknown').map((f) => f.token))
     },
   })
   const batchRunning = batch.isPending
+  const matched = batchFeedback.filter((f) => f.status === 'added' || f.status === 'duplicate')
 
   return (
     <div>
@@ -300,7 +331,7 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
       <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
         <SymbolSearch onAdd={addRow} exclude={selected} />
         <button
-          onClick={() => { setBatchOpen((v) => !v); setBatchFeedback([]) }}
+          onClick={() => setBatchOpen((v) => !v)}
           style={{
             display: 'flex', alignItems: 'center', gap: 6, padding: '9px 14px',
             borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer',
@@ -352,20 +383,20 @@ function HoldingsEditor({ rows, onChange, onUnresolved }: {
               <SwitchGuestAction error={batch.error} onSwitched={() => batch.reset()} />
             </p>
           )}
-          {batchFeedback.length > 0 && (
+          {matched.length > 0 && (
             <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {batchFeedback.map((f, index) => (
+              {matched.map((f, index) => (
                 <div key={`${f.token}-${index}`} style={{ fontSize: 11, color: 'var(--gr-text-secondary)' }}>
                   {f.status === 'added' && <span style={{ color: 'var(--gr-green)' }}>✓ 已识别 · {f.name}</span>}
                   {f.status === 'duplicate' && <span style={{ color: 'var(--gr-orange)' }}>· {f.name} 组合中已存在，忽略重复</span>}
-                  {f.status === 'ambiguous' && <span>「{f.token}」匹配多个标的，已跳过，请输入完整代码</span>}
-                  {f.status === 'unknown' && <span style={{ color: 'var(--gr-red)' }}>✕ 「{f.token}」未识别该证券代码/名称，已跳过</span>}
                 </div>
               ))}
             </div>
           )}
         </div>
       )}
+
+      <BatchNotice feedback={batchFeedback} onClear={() => setBatchFeedback([])} />
 
       {/* 已选持仓表 */}
       {rows.length > 0 ? (
@@ -551,7 +582,7 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
   const [result, setResult] = useState<DiagnosisResult | null>(null)
   const [pendingSnapshot, setPendingSnapshot] = useState<{ id: string; epoch: number } | null>(null)
   const pendingSnapshotId = pendingSnapshot?.epoch === sessionEpoch ? pendingSnapshot.id : null
-  const [unresolvedSymbols, setUnresolvedSymbols] = useState<string[]>([])
+  const [batchFeedback, setBatchFeedback] = useState<BatchFeedback[]>([])
   const resultsRef = useRef<HTMLDivElement>(null)
 
   const diagnoseMut = useMutation({
@@ -605,7 +636,7 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
     },
     onSuccess: (rows) => {
       setHoldings(rows)
-      setUnresolvedSymbols([])
+      setBatchFeedback([])
       setPendingSnapshot(null)
       setResult(null)
       diagnoseMut.reset()
@@ -655,7 +686,7 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
         <HoldingsEditor
           rows={holdings}
           onChange={(rows) => { setHoldings(rows); setPendingSnapshot(null); setResult(null); diagnoseMut.reset() }}
-          onUnresolved={setUnresolvedSymbols}
+          feedbackState={[batchFeedback, setBatchFeedback]}
         />
       </div>
 
@@ -706,17 +737,7 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
       {result && !diagnoseMut.isPending && (
         <div ref={resultsRef} style={{ scrollMarginTop: 16 }}>
           <ReportView result={result} />
-          {unresolvedSymbols.length > 0 && (
-            <div style={{
-              marginTop: 16, borderRadius: 10, padding: '10px 14px',
-              background: 'var(--gr-orange-light)', border: '1px solid #FDE68A',
-              fontSize: 11, color: '#92400E',
-            }}>
-              {unresolvedSymbols.map((s, index) => (
-                <div key={`${s}-${index}`}>「{s}」未能识别，已跳过</div>
-              ))}
-            </div>
-          )}
+          <BatchNotice feedback={batchFeedback} />
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
             <button

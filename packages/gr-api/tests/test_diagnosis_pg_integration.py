@@ -672,9 +672,10 @@ async def _submit(conn, request, key=None):
 
 
 async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
-    diagnosis_dsn, tmp_path, replay_helpers, monkeypatch
+    legacy_dsn, tmp_path, replay_helpers, monkeypatch
 ):
-    request, version = await _replay_request(diagnosis_dsn, tmp_path, replay_helpers, monkeypatch)
+    # 回放数据会提交真实股票代码，使用函数级隔离库，避免污染共享诊断库。
+    request, version = await _replay_request(legacy_dsn, tmp_path, replay_helpers, monkeypatch)
     key = uuid4().hex
     original_compute = svc._compute_plan
 
@@ -684,7 +685,7 @@ async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
         return payload, facts
 
     monkeypatch.setattr(svc, "_compute_plan", compute)
-    async with await _connect(diagnosis_dsn) as conn:
+    async with await _connect(legacy_dsn) as conn:
         async with svc.publication.consistent_read(conn, mutation=True):
             sid, first = await _submit(conn, request, key)
             await _assert_frozen_result(conn, sid, first)
@@ -751,9 +752,7 @@ async def test_sealed_snapshot_reuses_replay_for_new_benchmark(
             with pytest.raises(ApiError, match="publication is unavailable"):
                 await svc.publication.require_publication(conn, version)
 
-        await _assert_frozen_reads(
-            conn, diagnosis_dsn, request, key, sid, first, version, monkeypatch
-        )
+        await _assert_frozen_reads(conn, legacy_dsn, request, key, sid, first, version, monkeypatch)
 
 
 @pytest.fixture
@@ -1424,6 +1423,135 @@ async def test_share_revocation_commits_across_connections(
         report = await client.get(f"{path}/report")
         assert report.status_code == 404
         assert report.json()["error"]["message"] == "share token revoked"
+
+
+async def test_search_instruments_cnspell_and_ranking(diagnosis_dsn: str) -> None:
+    """在同一事务内构造竞争候选，验证排序、在市范围和 LIKE 字面匹配。"""
+    conn = await _connect(diagnosis_dsn)
+
+    async def add(
+        symbol: str,
+        cnspell: str | None,
+        name: str = "测试标的",
+        *,
+        asset: str = "stock",
+        status: str = "active",
+        delist_date: date | None = None,
+        with_profile: bool = True,
+    ) -> None:
+        exchange = {"SH": "XSHG", "SZ": "XSHE", "BJ": "XBSE"}[symbol.split(".")[1]]
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO meta.instruments (symbol, asset, exchange, name, status, delist_date)
+                VALUES (%s, %s, %s, %s, %s, %s) RETURNING instrument_id
+                """,
+                (symbol, asset, exchange, name, status, delist_date),
+            )
+            if with_profile:
+                row = await cur.fetchone()
+                assert row is not None
+                await cur.execute(
+                    """
+                    INSERT INTO meta.stock_profile (instrument_id, cnspell, source)
+                    VALUES (%s, %s, 'tushare')
+                    """,
+                    (row["instrument_id"], cnspell),
+                )
+
+    async def symbols(query: str, limit: int = 50) -> list[str]:
+        rows = await svc.search_instruments(conn, query, limit=limit, as_of=_AS_OF)
+        return [row["symbol"] for row in rows]
+
+    try:
+        async with conn.transaction(force_rollback=True):
+            await add("600909.SH", "gZ", delist_date=_AS_OF + timedelta(days=1))
+            await add("000902.SZ", " GZMT ")
+            await add("600903.SH", "GZAB")
+            await add("000901.SZ", "XGZMT")
+
+            # 以下标的即使拼音精确命中，也必须在排序和限幅前排除。
+            await add("000900.SZ", "GZ", delist_date=_AS_OF - timedelta(days=1))
+            await add("000899.SZ", "GZ", delist_date=_AS_OF)
+            await add("000898.SZ", "GZ", status="inactive")
+            await add("830001.BJ", "GZ")
+            await add("900901.SH", "GZ")
+            await add("200001.SZ", "GZ")
+            await add("201872.SZ", "GZ")
+            await add("510300.SH", "GZ", asset="etf")
+            assert await symbols("gz") == ["600909.SH", "000902.SZ", "600903.SH", "000901.SZ"]
+            assert await symbols("gz", limit=1) == ["600909.SH"]
+
+            # 代码更小的前缀、子串候选排在全部精确匹配之后。
+            await add("000890.SZ", "GZMTX")
+            await add("000903.SZ", "gzmt")
+            await add("000904.SZ", "GzMt")
+            await add("600519.SH", "GZMT", "贵州茅台")
+            for query in ("gzmt", "GZMT", " GzMt "):
+                assert await symbols(query) == [
+                    "000902.SZ",
+                    "000903.SZ",
+                    "000904.SZ",
+                    "600519.SH",
+                    "000890.SZ",
+                    "000901.SZ",
+                ]
+            assert await symbols("zmt") == [
+                "000890.SZ",
+                "000901.SZ",
+                "000902.SZ",
+                "000903.SZ",
+                "000904.SZ",
+                "600519.SH",
+            ]
+
+            await add("000600.SZ", None, "无档案", with_profile=False)
+            await add("000001.SZ", None, "平安银行")
+            await add("000002.SZ", "   ", "空白拼音")
+            for symbol, name in (
+                ("000600.SZ", "无档案"),
+                ("000001.SZ", "平安银行"),
+                ("000002.SZ", "空白拼音"),
+            ):
+                assert await symbols(symbol.split(".")[0]) == [symbol]
+                assert await symbols(name) == [symbol]
+            assert await symbols("600") == ["600519.SH", "600903.SH", "600909.SH", "000600.SZ"]
+            assert await symbols("sh600") == ["600519.SH", "600903.SH", "600909.SH"]
+            assert await symbols("sh60051") == ["600519.SH"]
+            assert await symbols("sz000001") == ["000001.SZ"]
+            assert await symbols("sh000001") == []
+            await add("000003.SZ", "600519")
+            assert await symbols("600519") == ["600519.SH", "000003.SZ"]
+            assert await symbols("600519.SH") == ["600519.SH"]
+
+            await add("601001.SH", "ST")
+            await add("000015.SZ", "STK")
+            await add("000014.SZ", None, "ST样本")
+            await add("000013.SZ", "XST")
+            await add("000012.SZ", None, "*ST样本")
+            assert await symbols("st") == [
+                "601001.SH",
+                "000014.SZ",
+                "000015.SZ",
+                "000012.SZ",
+                "000013.SZ",
+            ]
+            assert await symbols("*st") == ["000012.SZ"]
+            await add("000006.SZ", "SHJC")
+            await add("601002.SH", "SZNY")
+            assert await symbols("shjc") == ["000006.SZ"]
+            assert await symbols("szny") == ["601002.SH"]
+
+            await add("000007.SZ", "A%B")
+            await add("000008.SZ", "A_B")
+            await add("000009.SZ", "A\\B")
+            await add("000010.SZ", "AXB")
+            assert await symbols("%") == ["000007.SZ"]
+            assert await symbols("_") == ["000008.SZ"]
+            assert await symbols("\\") == ["000009.SZ"]
+            assert await symbols("a\\") == ["000009.SZ"]
+    finally:
+        await conn.close()
 
 
 async def test_active_user_single_slot(

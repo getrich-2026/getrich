@@ -3058,8 +3058,9 @@ async def search_instruments(
     limit: int = 10,
     as_of: date | None = None,
 ) -> list[dict[str, Any]]:
-    """``GET /instruments/search``：按代码前缀优先、名称前缀次之、模糊子串兜底搜索在市沪深 A 股。
+    """``GET /instruments/search`` 按代码、简称或拼音缩写搜索在市沪深 A 股。
 
+    匹配优先级为代码精确 → 代码前缀或拼音精确 → 简称或拼音前缀 → 模糊子串，同档按代码升序。
     仅返回诊断一期范围内的在市沪深 A 股个股（排除北交所、B 股、已退市及非股票资产），
     使用显式上海时区日期判断退市边界。
     """
@@ -3083,33 +3084,41 @@ async def search_instruments(
     code_fuzzy = f"%{escaped_code}%"
     name_prefix = f"{escaped_name}%"
     name_fuzzy = f"%{escaped_name}%"
+    cnspell_exact = upper
+    escaped_cnspell = _escape_like(upper)
+    cnspell_prefix = f"{escaped_cnspell}%"
+    cnspell_fuzzy = f"%{escaped_cnspell}%"
 
     async with db.cursor() as cur:
         await cur.execute(
             """
-            SELECT instrument_id,
-                   symbol,
-                   split_part(symbol, '.', 1) AS code,
-                   COALESCE(name, symbol) AS name,
-                   exchange
-            FROM meta.instruments
-            WHERE asset = 'stock'
-              AND exchange = ANY(%s)
-              AND status = 'active'
-              AND (delist_date IS NULL OR delist_date > %s)
-              AND symbol !~ '^(900[0-9]{3}\\.SH|200[0-9]{3}\\.SZ|201872\\.SZ)$'
+            SELECT i.instrument_id,
+                   i.symbol,
+                   split_part(i.symbol, '.', 1) AS code,
+                   COALESCE(i.name, i.symbol) AS name,
+                   i.exchange
+            FROM meta.instruments AS i
+            LEFT JOIN meta.stock_profile AS sp ON sp.instrument_id = i.instrument_id
+            WHERE i.asset = 'stock'
+              AND i.exchange = ANY(%s)
+              AND i.status = 'active'
+              AND (i.delist_date IS NULL OR i.delist_date > %s)
+              AND i.symbol !~ '^(900[0-9]{3}\\.SH|200[0-9]{3}\\.SZ|201872\\.SZ)$'
               AND (
-                  symbol ILIKE %s ESCAPE '\\'
-                  OR COALESCE(name, '') ILIKE %s ESCAPE '\\'
+                  i.symbol ILIKE %s ESCAPE '\\'
+                  OR COALESCE(i.name, '') ILIKE %s ESCAPE '\\'
+                  OR BTRIM(COALESCE(sp.cnspell, '')) ILIKE %s ESCAPE '\\'
               )
             ORDER BY
                 CASE
-                    WHEN UPPER(symbol) = %s OR split_part(UPPER(symbol), '.', 1) = %s THEN 0
-                    WHEN symbol ILIKE %s ESCAPE '\\' THEN 1
-                    WHEN COALESCE(name, '') ILIKE %s ESCAPE '\\' THEN 2
+                    WHEN UPPER(i.symbol) = %s OR split_part(UPPER(i.symbol), '.', 1) = %s THEN 0
+                    WHEN i.symbol ILIKE %s ESCAPE '\\'
+                      OR UPPER(BTRIM(COALESCE(sp.cnspell, ''))) = %s THEN 1
+                    WHEN COALESCE(i.name, '') ILIKE %s ESCAPE '\\'
+                      OR BTRIM(COALESCE(sp.cnspell, '')) ILIKE %s ESCAPE '\\' THEN 2
                     ELSE 3
                 END,
-                symbol ASC
+                i.symbol ASC
             LIMIT %s
             """,
             (
@@ -3117,10 +3126,13 @@ async def search_instruments(
                 today,
                 code_fuzzy,
                 name_fuzzy,
+                cnspell_fuzzy,
                 code_query,
                 code_query,
                 code_prefix,
+                cnspell_exact,
                 name_prefix,
+                cnspell_prefix,
                 capped,
             ),
         )

@@ -40,12 +40,13 @@ def _fake_db(rows: list[dict[str, Any]]) -> tuple[MagicMock, AsyncMock]:
 async def test_search_instruments_blank_query_skips_database() -> None:
     db, cursor = _fake_db([])
     assert await svc.search_instruments(db, "") == []
-    assert await svc.search_instruments(db, "   \t  ") == []
+    assert await svc.search_instruments(db, "   ") == []
+    assert await svc.search_instruments(db, "\t") == []
     cursor.execute.assert_not_awaited()
 
 
 @pytest.mark.anyio
-async def test_search_instruments_prefix_fuzzy_exchange_hint_and_like_escape() -> None:
+async def test_search_instruments_sql_and_rows() -> None:
     sample_rows = [
         {
             "instrument_id": 30698,
@@ -64,41 +65,103 @@ async def test_search_instruments_prefix_fuzzy_exchange_hint_and_like_escape() -
     ]
     db, cursor = _fake_db(sample_rows)
     res = await svc.search_instruments(db, " 6 ", limit=10, as_of=date(2026, 11, 26))
-    assert len(res) == 2
-    assert res[0]["symbol"] == "600000.SH"
-    assert res[0]["code"] == "600000"
+    assert res == sample_rows
     sql, params = cursor.execute.call_args.args
-    assert "FROM meta.instruments" in sql
-    assert "status = 'active'" in sql
-    assert "ESCAPE '\\'" in sql
+    sql = " ".join(sql.split())
+    assert sql.count("%s") == len(params) == 12
+    assert "FROM meta.instruments AS i" in sql
+    assert "LEFT JOIN meta.stock_profile AS sp ON sp.instrument_id = i.instrument_id" in sql
+    assert "sp.cnspell IS NOT NULL" not in sql
+    assert "sp.source" not in sql
+    assert "i.asset = 'stock' AND i.exchange = ANY(%s) AND i.status = 'active'" in sql
+    assert "(i.delist_date IS NULL OR i.delist_date > %s)" in sql
+    assert r"i.symbol !~ '^(900[0-9]{3}\.SH|200[0-9]{3}\.SZ|201872\.SZ)$'" in sql
+    like = r"ILIKE %s ESCAPE '\'"
+    spell = "BTRIM(COALESCE(sp.cnspell, ''))"
+    assert (f"i.symbol {like} OR COALESCE(i.name, '') {like} OR {spell} {like}") in sql
+    assert (
+        "ORDER BY CASE "
+        "WHEN UPPER(i.symbol) = %s OR split_part(UPPER(i.symbol), '.', 1) = %s THEN 0 "
+        f"WHEN i.symbol {like} OR UPPER({spell}) = %s THEN 1 "
+        f"WHEN COALESCE(i.name, '') {like} OR {spell} {like} THEN 2 "
+        "ELSE 3 END, i.symbol ASC LIMIT %s"
+    ) in sql
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query", "exchanges", "code", "spell"),
+    [
+        ("gzmt", ["XSHE", "XSHG"], "GZMT", "GZMT"),
+        ("GZMT", ["XSHE", "XSHG"], "GZMT", "GZMT"),
+        (" GzMt ", ["XSHE", "XSHG"], "GZMT", "GZMT"),
+        ("gz", ["XSHE", "XSHG"], "GZ", "GZ"),
+        ("zmt", ["XSHE", "XSHG"], "ZMT", "ZMT"),
+        ("sh60051", ["XSHG"], "60051", "SH60051"),
+        ("sz000001", ["XSHE"], "000001", "SZ000001"),
+        ("SHJC", ["XSHE", "XSHG"], "SHJC", "SHJC"),
+        ("SZNY", ["XSHE", "XSHG"], "SZNY", "SZNY"),
+        ("sh", ["XSHE", "XSHG"], "SH", "SH"),
+        ("sz", ["XSHE", "XSHG"], "SZ", "SZ"),
+    ],
+)
+async def test_search_instruments_parameters(
+    query: str, exchanges: list[str], code: str, spell: str
+) -> None:
+    db, cursor = _fake_db([])
+    day = date(2026, 11, 26)
+    await svc.search_instruments(db, query, limit=15, as_of=day)
+    _, params = cursor.execute.call_args.args
+    name = query.strip()
+    assert params == (
+        exchanges,
+        day,
+        f"%{code}%",
+        f"%{name}%",
+        f"%{spell}%",
+        code,
+        code,
+        f"{code}%",
+        spell,
+        f"{name}%",
+        f"{spell}%",
+        15,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query", "escaped"),
+    [("%", r"\%"), ("_", r"\_"), ("\\", r"\\"), (r"60%_\1", r"60\%\_\\1"), ("gz\\", r"gz\\")],
+)
+async def test_search_instruments_like_escape(query: str, escaped: str) -> None:
+    db, cursor = _fake_db([])
+    day = date(2026, 11, 26)
+    await svc.search_instruments(db, query, as_of=day)
+    _, params = cursor.execute.call_args.args
     assert params == (
         ["XSHE", "XSHG"],
-        date(2026, 11, 26),
-        "%6%",
-        "%6%",
-        "6",
-        "6",
-        "6%",
-        "6%",
+        day,
+        f"%{escaped.upper()}%",
+        f"%{escaped}%",
+        f"%{escaped.upper()}%",
+        query.upper(),
+        query.upper(),
+        f"{escaped.upper()}%",
+        query.upper(),
+        f"{escaped}%",
+        f"{escaped.upper()}%",
         10,
     )
 
-    # 支持 SH/SZ 交易所前缀输入（如 sh600519）
-    db_sh, cur_sh = _fake_db([])
-    await svc.search_instruments(db_sh, "sh60051", limit=15, as_of=date(2026, 11, 26))
-    _, sh_params = cur_sh.execute.call_args.args
-    assert sh_params[0] == ["XSHG"]
-    assert sh_params[2] == "%60051%"
-    assert sh_params[6] == "60051%"
-    assert sh_params[8] == 15
 
-    # LIKE 通配符 % / _ / \ 必须转义，避免通配注入
-    db_esc, cur_esc = _fake_db([])
-    await svc.search_instruments(db_esc, "60%_\\1", limit=100, as_of=date(2026, 11, 26))
-    _, esc_params = cur_esc.execute.call_args.args
-    assert esc_params[2] == "%60\\%\\_\\\\1%"
-    assert esc_params[6] == "60\\%\\_\\\\1%"
-    assert esc_params[8] == 50  # 上限保护
+@pytest.mark.anyio
+@pytest.mark.parametrize(("limit", "expected"), [(0, 1), (100, 50)])
+async def test_search_instruments_limit(limit: int, expected: int) -> None:
+    db, cursor = _fake_db([])
+    await svc.search_instruments(db, "600", limit=limit)
+    _, params = cursor.execute.call_args.args
+    assert params[11] == expected
 
 
 def _make_client(tmp_path: Path, *, v1_only: bool = True) -> TestClient:
@@ -129,7 +192,8 @@ def test_http_search_instruments_auth_validation_and_success(
     auth = {"Authorization": f"Bearer {token}"}
 
     # 1) 未登录 401 + 4 项安全头
-    unauth = client.get("/v1/diagnosis/instruments/search?q=6")
+    path = "/v1/diagnosis/instruments/search"
+    unauth = client.get(path, params={"q": "6"})
     assert unauth.status_code == 401
     assert unauth.json()["error"]["code"] == "unauthorized"
     assert all(h in unauth.headers for h in HEADERS)
@@ -147,7 +211,7 @@ def test_http_search_instruments_auth_validation_and_success(
         ]
     )
     monkeypatch.setattr(svc, "search_instruments", mock_search)
-    ok_resp = client.get("/v1/diagnosis/instruments/search?q=60051&limit=10", headers=auth)
+    ok_resp = client.get(path, params={"q": "gzmt"}, headers=auth)
     assert ok_resp.status_code == 200
     assert ok_resp.headers["Cache-Control"] == "private, no-store"
     assert all(h in ok_resp.headers for h in HEADERS)
@@ -163,15 +227,21 @@ def test_http_search_instruments_auth_validation_and_success(
         }
     ]
     mock_search.assert_awaited_once()
-    assert mock_search.call_args.args[1] == "60051"
+    assert mock_search.call_args.args[1] == "gzmt"
     assert mock_search.call_args.kwargs == {"limit": 10}
 
-    # 3) limit 越界与超长 q 返回诊断 422 契约
-    bad_limit = client.get("/v1/diagnosis/instruments/search?q=6&limit=51", headers=auth)
-    assert bad_limit.status_code == 422
-    assert bad_limit.json()["error"]["code"] == "validation_error"
-    assert all(h in bad_limit.headers for h in HEADERS)
+    for query in ("60051", "a" * 64):
+        resp = client.get(path, params={"q": query, "limit": 50}, headers=auth)
+        assert resp.status_code == 200
+        assert resp.headers["Cache-Control"] == "private, no-store"
+        assert all(h in resp.headers for h in HEADERS)
+        assert mock_search.call_args.args[1] == query
+        assert mock_search.call_args.kwargs == {"limit": 50}
 
-    bad_q = client.get(f"/v1/diagnosis/instruments/search?q={'6' * 65}", headers=auth)
-    assert bad_q.status_code == 422
-    assert bad_q.json()["error"]["code"] == "validation_error"
+    # 3) limit 越界与超长 q 返回诊断 422 契约
+    for suffix in ("q=6&limit=0", "q=6&limit=51", f"q={'6' * 65}"):
+        invalid = client.get(f"{path}?{suffix}", headers=auth)
+        assert invalid.status_code == 422
+        assert invalid.json()["error"]["code"] == "validation_error"
+        assert all(h in invalid.headers for h in HEADERS)
+    assert mock_search.await_count == 3
