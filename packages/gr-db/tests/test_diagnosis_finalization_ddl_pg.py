@@ -101,8 +101,11 @@ def _dictionary(capsys, *, fail_on_drift=False):
 @REAL_PG
 @pytest.mark.integration
 def test_fresh_runner_applies_full_chain(isolated_db):
+    expected_paths = sorted(DDL.glob("*.sql"))
     plan = migrate_postgres(isolated_db)
-    assert [int(m.name[:3]) for m in plan.migrations] == list(range(66))
+    assert [m.name for m in plan.migrations] == [p.name for p in expected_paths]
+    assert [int(m.name[:3]) for m in plan.migrations] == list(range(len(expected_paths)))
+    assert len(plan.migrations) >= 66
     assert [key for key, row in _specs(isolated_db).items() if row[5]] == [V2]
     assert _run_status_length(isolated_db) == 24
     cols = {
@@ -155,8 +158,10 @@ def test_upgrade_preserves_old_rows_and_is_idempotent(before_064, capsys):
         )
     conn.commit()
 
+    expected_upgrade = [p.name for p in sorted(DDL.glob("*.sql")) if p.name >= PATH.name]
     plan = migrate_postgres(conn)
-    assert [m.name for m in plan.migrations] == [PATH.name, "065_option_greeks_precision.sql"]
+    assert [m.name for m in plan.migrations] == expected_upgrade
+    assert expected_upgrade[:2] == [PATH.name, "065_option_greeks_precision.sql"]
     assert _run_status_length(conn) == 24
     assert conn.execute(
         "SELECT status,result_payload FROM diag.portfolio_snapshot WHERE snapshot_id=%s",

@@ -7,6 +7,7 @@ from typing import LiteralString, cast
 import psycopg
 import pytest
 from gr_db import POSTGRES_DDL_DIR, migrate_postgres
+from gr_db.ddl_lint import SELF_EXPLANATORY_COLUMNS
 from psycopg.sql import SQL
 
 
@@ -73,7 +74,8 @@ def test_baseline_catalog_comments_and_direct_replay(pg_conn: psycopg.Connection
         "SELECT is_active FROM app.users WHERE email = 'demo@getrich.io'"
     ).fetchone() == (False,)
 
-    # 042 已从动态兜底改为显式注释：新增表或列漏写注释时在此暴露，不再被自动补齐掩盖。
+    # 042 已从动态兜底改为显式注释：新增表或非自明业务列漏写注释时在此暴露；
+    # 自明主键与审计列复用 SELF_EXPLANATORY_COLUMNS，与静态门禁和数据字典漂移检查口径一致。
     missing = pg_conn.execute(
         "SELECT n.nspname || '.' || c.relname || '.' || a.attname "
         "FROM pg_class c "
@@ -81,6 +83,7 @@ def test_baseline_catalog_comments_and_direct_replay(pg_conn: psycopg.Connection
         "JOIN pg_attribute a "
         "  ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
         "WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(%s) "
+        "  AND NOT (a.attname = ANY(%s)) "
         "  AND col_description(c.oid, a.attnum) IS NULL "
         "UNION "
         "SELECT n.nspname || '.' || c.relname FROM pg_class c "
@@ -88,7 +91,11 @@ def test_baseline_catalog_comments_and_direct_replay(pg_conn: psycopg.Connection
         "WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY(%s) "
         "  AND obj_description(c.oid, 'pg_class') IS NULL "
         "ORDER BY 1",
-        (list(_MANAGED_SCHEMAS), list(_MANAGED_SCHEMAS)),
+        (
+            list(_MANAGED_SCHEMAS),
+            sorted(SELF_EXPLANATORY_COLUMNS),
+            list(_MANAGED_SCHEMAS),
+        ),
     ).fetchall()
     assert missing == []
     pg_conn.commit()
