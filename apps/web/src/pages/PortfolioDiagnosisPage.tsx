@@ -4,7 +4,7 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { Search, X, ClipboardPaste, Sparkles, GitCompareArrows, PieChart, Trash2 } from 'lucide-react'
 import { allowGuest, diagnosisMock, ensureSession, ReauthRequiredError, switchToGuestSession } from '@/api/auth'
 import { trackDiagnosis } from '@/api/telemetry'
-import { formatApiError, getDiagnosisReport, recordReportView, runDiagnosis, searchSymbols } from '@/api/diagnosis'
+import { formatApiError, getDiagnosisReport, runDiagnosis, searchSymbols } from '@/api/diagnosis'
 import type {
   DiagnosisResult,
   ReportResponse,
@@ -120,13 +120,14 @@ function newHolding({ instrument_id, symbol, name }: SymbolSuggestion): HoldingR
   return { instrument_id, symbol, name, weight: 1 }
 }
 
-function useDiagnosisReport(result: DiagnosisResult | null) {
+function useDiagnosisReport(result: DiagnosisResult | null, sessionEpoch: number) {
   const snapshotId = result?.snapshot_id
-  const query = useQuery<ReportResponse, Error>({
-    queryKey: ['diagnosis-report', snapshotId, 'holdings'],
+  // 服务端在成功读取报告时自动记录 diagnosis.report_viewed；前端只保留单次查询，不重复埋点。
+  return useQuery<ReportResponse, Error>({
+    queryKey: ['diagnosis-report', sessionEpoch, snapshotId, 'pro', 'holdings'],
     queryFn: ({ signal }) => {
       if (!snapshotId) throw new Error('缺少诊断快照标识')
-      return getDiagnosisReport(snapshotId, { detail: 'holdings', signal })
+      return getDiagnosisReport(snapshotId, { userLevel: 'pro', detail: 'holdings', signal })
     },
     enabled: Boolean(
       snapshotId
@@ -140,10 +141,6 @@ function useDiagnosisReport(result: DiagnosisResult | null) {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   })
-  useEffect(() => {
-    if (result && query.data) recordReportView(result, query.data)
-  }, [result, query.data])
-  return query
 }
 
 function ReportView({ result, loading, error, onRetry }: {
@@ -158,6 +155,7 @@ function ReportView({ result, loading, error, onRetry }: {
     <div role="alert" className="mt-4 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
       扩展明细读取失败：{formatApiError(error)}。核心诊断结果不受影响。
       <button type="button" className="ml-2 min-h-11 cursor-pointer px-2 font-semibold underline" onClick={onRetry}>重试</button>
+      <SwitchGuestAction error={error} />
     </div>
   )
   return null
@@ -624,7 +622,7 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
   const pendingSnapshotId = pendingSnapshot?.epoch === sessionEpoch ? pendingSnapshot.id : null
   const [batchFeedback, setBatchFeedback] = useState<BatchFeedback[]>([])
   const resultsRef = useRef<HTMLDivElement>(null)
-  const reportQuery = useDiagnosisReport(result)
+  const reportQuery = useDiagnosisReport(result, sessionEpoch)
 
   const diagnoseMut = useMutation({
     onMutate: () => setResult(null),
@@ -814,7 +812,7 @@ function RebalanceMode({ holdings, setHoldings, sessionEpoch }: {
   const pendingSnapshotId = pendingSnapshot?.epoch === sessionEpoch ? pendingSnapshot.id : null
 
   const afterRows = after ?? holdings
-  const reportQuery = useDiagnosisReport(result)
+  const reportQuery = useDiagnosisReport(result, sessionEpoch)
 
   const compareMut = useMutation({
     onMutate: () => setResult(null),

@@ -66,7 +66,7 @@ export function generateIdempotencyKey(): string {
 }
 
 function isProgress(
-  result: DiagnosisResult | SnapshotProgress,
+  result: DiagnosisResult | ReportResponse | SnapshotProgress,
 ): result is SnapshotProgress {
   return result.run_status === 'pending' || result.run_status === 'running'
 }
@@ -128,20 +128,16 @@ export interface DiagnosisReportOptions {
   signal?: AbortSignal
 }
 
-export function getDiagnosisReport(snapshotId: string, options: DiagnosisReportOptions = {}) {
+export async function getDiagnosisReport(
+  snapshotId: string,
+  options: DiagnosisReportOptions = {},
+): Promise<ReportResponse> {
   const { userLevel = 'pro', detail, signal } = options
-  return http.get<ReportResponse>(`/diagnosis/snapshots/${snapshotId}/report`, {
-    params: { user_level: userLevel, detail },
-    signal,
-  })
-}
-
-const viewed = new Set<string>()
-
-/** 报告请求由 react-query 统一完成；此处只在成功取得同一快照报告后去重记账。 */
-export function recordReportView(result: DiagnosisResult, report: ReportResponse) {
-  const id = result.snapshot_id
-  if (diagnosisMock || result.mock || viewed.has(id) || report.snapshot_id !== id) return
-  if (result.run_status !== 'succeeded' && result.run_status !== 'partially_succeeded') return
-  viewed.add(id)
+  const report = await http.get<ReportResponse | SnapshotProgress>(
+    `/diagnosis/snapshots/${snapshotId}/report`,
+    { params: { user_level: userLevel, detail }, signal },
+  )
+  // 202 仍是进度响应，不能当作完整报告交给 sections 渲染；由现有错误态提供手动重试。
+  if (isProgress(report)) throw new Error('报告仍在生成中，请稍后重试')
+  return report
 }

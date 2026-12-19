@@ -1,10 +1,13 @@
 /** 持仓诊断报告按方案展示三态指标，数据与口径均取自快照。 */
 import { Fragment } from 'react'
 import type {
+  CalculationHolding,
   DiagnosisResult,
   DrawdownDetail,
+  ExposureMetrics,
   HoldingRiskComparisonBlock,
   InstrumentBeta,
+  InstrumentFactRow,
   InstrumentFactsBlock,
   MetricValue,
   PeriodComparison,
@@ -193,16 +196,25 @@ function DistBars({ title, m, labelMap }: {
   )
 }
 
-function signed(value: number, format: (x: number) => string = num) {
-  return (value > 0 ? '+' : '') + format(value)
+function signed(
+  value: number,
+  format: (x: number) => string = num,
+  decimals = 2,
+  scale = 1,
+) {
+  // 先按最终展示单位与精度舍入，避免微小尾差显示 +0.0 / -0.00。
+  const roundedDisplayValue = Number((value * scale).toFixed(decimals))
+  return (roundedDisplayValue > 0 ? '+' : '') + format(roundedDisplayValue / scale)
 }
 
 /** 条形长度相对最大绝对值缩放，数值始终保留原始口径与符号。 */
-function SignedBars({ title, m, format, labels }: {
+function SignedBars({ title, m, format, labels, decimals = 2, unitScale = 1 }: {
   title: string
   m: MetricValue<Record<string, number>>
   format: (x: number) => string
   labels?: Record<string, string>
+  decimals?: number
+  unitScale?: number
 }) {
   const rows = m.status === 'unavailable' ? [] : Object.entries(m.value)
   const scale = Math.max(0, ...rows.map(([, value]) => Math.abs(value)))
@@ -220,7 +232,7 @@ function SignedBars({ title, m, format, labels }: {
               ...(value < 0 ? { right: '50%', background: '#3B82F6' } : { left: '50%', background: '#E8473F' }),
             }} />
           </div>
-          <span className="text-right font-semibold tabular-nums">{signed(value, format)}</span>
+          <span className="text-right font-semibold tabular-nums">{signed(value, format, decimals, unitScale)}</span>
         </div>
       ))}
     </div>
@@ -524,57 +536,101 @@ function MetricTableValue({ metric, format }: {
 function findInstrumentFactsBlock(
   report: ReportResponse | undefined,
   planId: string,
+  expectedSnapshotId: string,
 ): InstrumentFactsBlock | null {
-  const section = report?.sections.find(
+  if (report?.snapshot_id !== expectedSnapshotId) return null
+  const section = report.sections?.find(
     item => item.plan_id === planId && item.kind === 'instrument' && item.section_id === `${planId}:instrument`,
   )
   if (!section || section.content.status !== 'ready') return null
   return section.content.value.find(block => block.type === 'instrument_facts') ?? null
 }
 
-function InstrumentFactsDetail({ block }: { block: InstrumentFactsBlock | null }) {
-  if (!block) return null
+function InstrumentFactsDetail({
+  reportBlock,
+  section,
+  holdings,
+  industryLabels,
+}: {
+  reportBlock: InstrumentFactsBlock | null
+  section: SectionResult<ExposureMetrics>
+  holdings: CalculationHolding[]
+  industryLabels?: Record<string, string>
+}) {
+  const metric = section.status === 'ready' ? section.value.instrument_facts : null
+  let items: InstrumentFactRow[] = reportBlock?.items ?? []
+  if (!reportBlock && metric && metric.status !== 'unavailable') {
+    items = holdings.flatMap(holding => {
+      const facts = metric.value[String(holding.instrument_id)]
+      return facts ? [{ ...holding, facts }] : []
+    })
+  }
+  const sectionReason = section.status === 'unavailable'
+    ? `成分透视不可用（${section.reason_code}）：${section.reason}`
+    : section.status === 'failed'
+      ? `成分透视计算失败（${section.error.code}）：${section.error.message}`
+      : null
+
   return (
-    <details className="mt-4 border-t border-[var(--gr-border-light)] pt-3" open={block.items.length <= 5}>
+    <details className="mt-4 border-t border-[var(--gr-border-light)] pt-3" open={items.length <= 5}>
       <summary className="min-h-11 cursor-pointer py-2 text-xs font-semibold text-[var(--gr-text-secondary)]">
-        逐股估值与基本面事实（{block.items.length} 只）
+        逐股估值与基本面事实（{items.length} 只）
       </summary>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[980px] text-left text-xs">
-          <thead className="text-[var(--gr-text-tertiary)]">
-            <tr className="border-b border-[var(--gr-border-light)]">
-              <th className="py-2 pr-3">代码／名称</th>
-              <th className="py-2 pr-3">行业</th>
-              <th className="py-2 pr-3 text-right">总市值</th>
-              <th className="py-2 pr-3 text-right">PB</th>
-              <th className="py-2 pr-3">估值日期</th>
-              <th className="py-2 pr-3 text-right">ROE</th>
-              <th className="py-2 pr-3">ROE 报告年度</th>
-              <th className="py-2">ROE 公告日期</th>
-            </tr>
-          </thead>
-          <tbody>
-            {block.items.map(row => (
-              <tr key={row.instrument_id} className="border-t border-[var(--gr-border-light)]">
-                <td className="py-2 pr-3">
-                  <div className="font-mono text-[11px]">{row.symbol}</div>
-                  <div>{row.name}</div>
-                </td>
-                <td className="py-2 pr-3">
-                  {row.facts.industry_name || '未提供'}
-                  {row.facts.industry_code && <span className="ml-1 font-mono text-[10px]">{row.facts.industry_code}</span>}
-                </td>
-                <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.total_mv_yi} format={value => `${num(value, 2)} 亿`} /></div></td>
-                <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.pb} format={value => num(value, 2)} /></div></td>
-                <td className="py-2 pr-3">{row.facts.valuation_date ?? '未提供'}</td>
-                <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.roe} format={value => pct(value, 2)} /></div></td>
-                <td className="py-2 pr-3">{row.facts.roe_report_year ?? '未提供'}</td>
-                <td className="py-2">{row.facts.roe_ann_date ?? '未提供'}</td>
+      {sectionReason && <p className="mb-2 text-xs text-[var(--gr-text-tertiary)]">{sectionReason}</p>}
+      {metric?.status === 'unavailable' && (
+        <p className="mb-2 text-xs text-[var(--gr-text-tertiary)]">逐股事实不可用（{metric.reason_code}）：{metric.reason}</p>
+      )}
+      {metric?.status === 'degraded' && (
+        <p className="mb-2 text-xs text-amber-800">逐股事实降级（{metric.reason_code}）：{metric.reason}</p>
+      )}
+      {items.length === 0 ? (
+        !sectionReason && metric?.status !== 'unavailable' && (
+          <p className="text-xs text-[var(--gr-text-tertiary)]">暂无逐股事实数据。</p>
+        )
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[980px] text-left text-xs">
+            <thead className="text-[var(--gr-text-tertiary)]">
+              <tr className="border-b border-[var(--gr-border-light)]">
+                <th className="py-2 pr-3">代码／名称</th>
+                <th className="py-2 pr-3">行业</th>
+                <th className="py-2 pr-3 text-right">总市值</th>
+                <th className="py-2 pr-3 text-right">PB</th>
+                <th className="py-2 pr-3">估值日期</th>
+                <th className="py-2 pr-3 text-right">ROE</th>
+                <th className="py-2 pr-3">ROE 报告年度</th>
+                <th className="py-2">ROE 公告日期</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {items.map(row => {
+                const industryCode = row.facts.industry_code
+                const industryName = row.facts.industry_name
+                  || (industryCode ? industryLabels?.[industryCode] : null)
+                  || '未分类'
+                return (
+                  <tr key={row.instrument_id} className="border-t border-[var(--gr-border-light)]">
+                    <td className="py-2 pr-3">
+                      <div className="font-mono text-[11px]">{row.symbol}</div>
+                      <div>{row.name}</div>
+                    </td>
+                    <td className="py-2 pr-3">
+                      {industryName}
+                      {industryCode && industryCode !== 'unclassified' && <span className="ml-1 font-mono text-[10px]">{industryCode}</span>}
+                    </td>
+                    <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.total_mv_yi} format={value => `${num(value, 2)} 亿`} /></div></td>
+                    <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.pb} format={value => num(value, 2)} /></div></td>
+                    <td className="py-2 pr-3">{row.facts.valuation_date ?? '未提供'}</td>
+                    <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.roe} format={value => pct(value, 2)} /></div></td>
+                    <td className="py-2 pr-3">{row.facts.roe_report_year ?? '未提供'}</td>
+                    <td className="py-2">{row.facts.roe_ann_date ?? '未提供'}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </details>
   )
 }
@@ -652,7 +708,7 @@ function PeriodComparisonDetail({ metric }: {
             <MetricStat
               label="收益差（组合 − 基准）"
               m={{ ...metric, value: metric.value.return_difference }}
-              fmt={value => signed(value, item => `${(item * 100).toFixed(2)} 个百分点`)}
+              fmt={value => signed(value, item => `${(item * 100).toFixed(2)} 个百分点`, 2, 100)}
             />
           </div>
           <p className="mt-2 text-[11px] leading-5 text-[var(--gr-text-tertiary)]">
@@ -670,7 +726,16 @@ function PeriodComparisonDetail({ metric }: {
 }
 
 function HoldingRiskDetail({ comparison }: { comparison: HoldingRiskComparisonBlock | null }) {
-  if (!comparison) return null
+  if (!comparison) {
+    return (
+      <div className="mt-4 border-t border-[var(--gr-border-light)] pt-4">
+        <h4 className="text-xs font-semibold text-[var(--gr-text-secondary)]">仓位与模型风险贡献对照</h4>
+        <p className="mt-2 text-xs text-[var(--gr-text-tertiary)]">
+          扩展明细暂不可用（报告未返回、读取失败或快照不一致）；其他核心风险指标不受影响。
+        </p>
+      </div>
+    )
+  }
   const stocks = comparison.stocks
   const industries = comparison.industries
   return (
@@ -695,7 +760,7 @@ function HoldingRiskDetail({ comparison }: { comparison: HoldingRiskComparisonBl
       ) : (
         <details className="mt-3" open={stocks.value.length <= 10}>
           <summary className="min-h-11 cursor-pointer py-2 text-xs font-semibold">
-            查看全部逐股与行业仓位风险明细（{stocks.value.length} 只）
+            查看全部逐股仓位风险明细（{stocks.value.length} 只）
           </summary>
           {stocks.status === 'degraded' && (
             <p className="mb-2 text-xs text-amber-800">逐股对照降级（{stocks.reason_code}）：{stocks.reason}</p>
@@ -704,18 +769,18 @@ function HoldingRiskDetail({ comparison }: { comparison: HoldingRiskComparisonBl
             差值为负表示风险贡献低于资金权重；风险贡献份额本身为负才表示该标的抵消部分组合风险。
           </p>
           <StockTable rows={stocks.value} />
-          <h5 className="mb-2 mt-5 text-xs font-semibold text-[var(--gr-text-secondary)]">行业仓位与风险贡献对照</h5>
-          {industries.status === 'unavailable' ? (
-            <p className="text-xs text-[var(--gr-text-tertiary)]">行业对照不可用（{industries.reason_code}）：{industries.reason}</p>
-          ) : (
-            <>
-              <IndustryTable rows={industries.value} />
-              {industries.status === 'degraded' && (
-                <p className="mt-2 text-xs text-amber-800">行业对照降级（{industries.reason_code}）：{industries.reason}</p>
-              )}
-            </>
-          )}
         </details>
+      )}
+      <h5 className="mb-2 mt-5 text-xs font-semibold text-[var(--gr-text-secondary)]">行业仓位与风险贡献对照</h5>
+      {industries.status === 'unavailable' ? (
+        <p className="text-xs text-[var(--gr-text-tertiary)]">行业对照不可用（{industries.reason_code}）：{industries.reason}</p>
+      ) : (
+        <>
+          <IndustryTable rows={industries.value} />
+          {industries.status === 'degraded' && (
+            <p className="mt-2 text-xs text-amber-800">行业对照降级（{industries.reason_code}）：{industries.reason}</p>
+          )}
+        </>
       )}
     </div>
   )
@@ -752,8 +817,8 @@ export default function DiagnosisReport({
   const top1 = exposure ? topNDetail(exposure.topn, 1) : null
   const top3 = exposure ? topNDetail(exposure.topn, 3) : null
   const top5 = exposure ? topNDetail(exposure.topn, 5) : null
-  const instrumentFactsBlock = findInstrumentFactsBlock(report, plan.plan_id)
-  const holdingRiskComparison = findComparisonBlock(report, plan.plan_id)
+  const instrumentFactsBlock = findInstrumentFactsBlock(report, plan.plan_id, result.snapshot_id)
+  const holdingRiskComparison = findComparisonBlock(report, plan.plan_id, result.snapshot_id)
   const hasNegativeRiskContrib = Boolean(
     risk
     && risk.risk_contribution_ratio.status !== 'unavailable'
@@ -831,7 +896,12 @@ export default function DiagnosisReport({
             </div>
           </div>
         )}
-        <InstrumentFactsDetail block={instrumentFactsBlock} />
+        <InstrumentFactsDetail
+          reportBlock={instrumentFactsBlock}
+          section={plan.section_a}
+          holdings={holdings}
+          industryLabels={exposure?.industry_labels}
+        />
       </Card>
 
       <SectionTitle no="SECTION 2" title="分散度与相关性" sub="L4 衡量正交风险源方差集中度，数值越大不代表越分散。" />
@@ -919,8 +989,8 @@ export default function DiagnosisReport({
         {history?.replay.status === 'unavailable' && <p className="my-3 text-xs">回放不可用：{history.replay.reason}</p>}
         {history && <PeriodComparisonDetail metric={history.period_comparison} />}
         <div className="mt-4 grid gap-5 md:grid-cols-2">
-          {risk && <SignedBars title="风险贡献占比" m={risk.risk_contribution_ratio} labels={instrumentLabels} format={pct} />}
-          {history && <SignedBars title="收益归因" m={history.return_attribution} format={pct} />}
+          {risk && <SignedBars title="风险贡献占比" m={risk.risk_contribution_ratio} labels={instrumentLabels} format={pct} decimals={1} unitScale={100} />}
+          {history && <SignedBars title="收益归因" m={history.return_attribution} format={pct} decimals={1} unitScale={100} />}
         </div>
       </Card>
 
@@ -1011,7 +1081,7 @@ const comparisonMetrics: Record<string, [string, 'ratio' | 'number']> = {
   portfolio_beta: ['组合 Beta', 'number'],
 }
 
-const points = (x: number) => signed(x, v => (v * 100).toFixed(2) + ' 个百分点')
+const points = (x: number) => signed(x, v => (v * 100).toFixed(2) + ' 个百分点', 2, 100)
 
 export function ComparisonCard({ result }: { result: DiagnosisResult }) {
   const comparison = sectionValue(result.comparison)
@@ -1047,7 +1117,7 @@ export function ComparisonCard({ result }: { result: DiagnosisResult }) {
                         <td>{format(right[key])}</td>
                         <td className="max-w-[220px] py-2">
                           {metric.status === 'unavailable' ? metric.reason : (
-                            <><DegradedBadge metric={metric} /> {unit === 'ratio' ? points(metric.value) : signed(metric.value, format)}</>
+                            <><DegradedBadge metric={metric} /> {unit === 'ratio' ? points(metric.value) : signed(metric.value, format, 3)}</>
                           )}
                         </td>
                       </tr>

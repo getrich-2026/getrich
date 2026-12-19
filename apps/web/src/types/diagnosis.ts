@@ -715,8 +715,10 @@ export function metricValue<T>(m: MetricValue<T>): T | null {
 export function findComparisonBlock(
   report: ReportResponse | undefined,
   planId: string,
+  expectedSnapshotId: string,
 ): HoldingRiskComparisonBlock | null {
-  const section = report?.sections.find(
+  if (report?.snapshot_id !== expectedSnapshotId) return null
+  const section = report.sections?.find(
     item => item.plan_id === planId && item.kind === 'risk' && item.section_id === `${planId}:risk`,
   )
   if (!section || section.content.status !== 'ready') return null

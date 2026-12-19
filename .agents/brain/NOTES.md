@@ -11,7 +11,7 @@
 
 ---
 
-## 当前状态与 V2 进展（2026-12-15，Asia/Shanghai）
+## 当前状态与 V2 进展（2026-12-19，Asia/Shanghai）
 
 - **V2.0 封版与云端正式上线验收通过（`v2.0.0`，66 条迁移）**：
   - **2026-12-15 云端全链路升级验收通过**：云端 `/srv/getrich` 已按 [V2 发布切换指南](../../docs/guides/v2-release-cutover.md) 完成 57→66 增量迁移（`057`～`065`）、首次全市场 DS06/DS07/DS08 原件采集与 `diag-publication-v4` + `pa12-universe-v2` 发布、切流 `current/{etl,app}`、V2 深度接口复验及真实 TimescaleDB L3 灾备还原验证，并打不可变标签 **`v2.0.0`**。运维脚本继续复用 `/srv/getrich/ops/`（`deploy-release.sh`、`getrich-api.service`、`run-v1-daily.py`、`run-backup.py`、`run-health.py`）与最小权限拆分配置（`api-prod.env` / `data-prod.env`）；米筐授权到期自动续期。
@@ -21,8 +21,9 @@
     3. **停用账号即时拦截加固（E1 批次 `auth-active-user-check`，已完成收口）**：已在 `deps.py`、`auth.py` 与 `pool.py` 完成独立只读短连接实时校验 `app.users.is_active`（含 `_QUERY_TIMEOUT=4s` 查询超时与 `_CLEANUP_TIMEOUT=5s` 取消收尾上限保护、受控 `503` 映射、Bearer/`sub` 与 JWT `payload`/`exp` 严校验、`require_user` 真子依赖改造；接受 `psycopg` 原生取消失败 `WARNING` 日志不作全局压制）；`gr-api` 全量离线（1,512 passed）、`ruff` / `basedpyright`（0 errors）与宿主 PG 18.6 真库单槽池集成用例（`test_active_user_single_slot` 覆盖 A06/A07/A11/A12）全部通过；前端接入 `/v1/auth/refresh` 后于环境层收紧 `JWT_EXPIRE_MINUTES`（见 [backlog.md](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich)）。
   - **V2.0 能力基线（子批 1～4 + 12-10～12-15 增量收口）**：
     - `057`～`065`（66 迁移）：12 项模型指标（含 L4、16 维风格暴露、模型相关性）、DS06～DS08 全市场自动封存回放 `pa12-universe-v2` 与三只全收益基准对照/Beta、调仓对比、M11 盲点与画像、完整终态冻结、私有 `/report` `InstrumentFactsBlock`、分享脱敏与 `DELETE /share/{token}` 幂等撤销、`GET /snapshots` 分页列表、`GET /instruments/search` 模糊搜索、`gr_tools.notify` 飞书告警、诊断计算复用提速、ETF/期货/期权接入修复及 `065` 期权 Greeks 精度扩展（详见 [D-033](DECISIONS.md#d-033)）。
-  - **下一步核心主线**：无感游客内测后端（`069_guest_users.sql`、`POST /v1/auth/guest`、最小权限闭合与 45 天续期原子轮换、`gr-telemetry --include-guests`）及主前端 `apps/web`「持仓诊断 V2 内测专版」阻塞项收口（单飞游客态、禁生产 Mock 降级、V2 金融指标口径与调仓对比修复、隐藏未开放模块与免责声明）已完成本地实现、离线/PG 18 隔离真库验收及双路独立只读审查收口（见 [D-034](DECISIONS.md#d-034)），待提交并推送内测；下一批再补历史列表/软删 UI、公开分享页路由 `/share/:token`、独立登录/注册页与备案后 HTTPS + `APP_ENV=prod` 切流。
-- **2026-12-19 持仓诊断 V2 第二批前端核心指标（report 功能先行交付，登录方案另议）**：已补齐逐股/行业风险对照、逐股事实、Instrument Beta、完整区间对比、回放波动率及 Top1/Top3/Top5 集中度；报告详情通过 react-query 单次请求 `/report?detail=holdings`，身份切换清理查询。`apps/web` 的 `lint` / `build` 与 375px 布局检查通过；随后已用专用注册联调账号和真实 8 股快照连接 `www.getrichlab.cn` 验证，详情请求仅 1 次且返回 200，六类指标均按真实响应渲染；调仓后生成独立 after 快照并各发起 1 次详情请求，30%/10% 新权重及六类指标均正确刷新。线上当前未部署 `/v1/auth/guest`，本地直连受 CORS 限制，本次经临时同源代理验证。
+  - **下一步核心主线**：无感游客内测后端（`069_guest_users.sql`、`POST /v1/auth/guest`、最小权限闭合与 45 天续期原子轮换、`gr-telemetry --include-guests`）及主前端 `apps/web`「持仓诊断 V2 内测专版」阻塞项收口（单飞游客态、禁生产 Mock 降级、V2 金融指标口径与调仓对比修复、隐藏未开放模块与免责声明）已完成实现与验收；PR #34 已合入 `dev@77ab38a`，本轮 CR 修复在 `fix/portfolio-diagnosis-report-cr` 本地完成、待提交推送。下一批再补历史列表/软删 UI、公开分享页路由 `/share/:token`、独立登录/注册页与备案后 HTTPS + `APP_ENV=prod` 切流。
+- **2026-12-19 持仓诊断 V2 第二批前端核心指标（report 功能先行交付，登录方案另议）**：PR #34 已合入 `dev@77ab38a`，补齐逐股/行业风险对照、逐股事实、Instrument Beta、完整区间对比、回放波动率及 Top1/Top3/Top5 集中度；报告详情通过 react-query 单次请求 `/report?detail=holdings`，身份切换清理查询。PR #34 验收时 `apps/web` 的 `lint` / `build` 与 375px 布局检查通过，专用注册联调账号和真实 8 股快照连接 `www.getrichlab.cn` 验证六类指标渲染。调仓推演使用**一个快照内的 before/after 两个 plan**，对该快照请求一次 `/report` 并以 `planId="after"` 展示调整后报告，30%/10% 新权重及六类指标均正确刷新；当轮两次报告请求来自先普通诊断、后调仓推演，并非 before/after 各一次。线上游客接口与 CORS 状态属于当时联调快照，部署前须按 [后端部署对齐清单](../../docs/plans/backend-deployment-alignment-2026-12-19.md) 复核。
+- **PR #34 CR 的 P1/P2 修复（2026-12-19，本地完成待提交）**：`/report` 的 202 进度响应显式进入可重试错误态；报告查询键加入身份 epoch 并显式请求 pro/holdings；扩展报告错误接入重新认证动作；报告 block 增加快照一致性校验，逐股事实可从 `/result` 回退，风险扩展缺失不再拖垮核心报告；section/metric 降级原因、独立行业数据和空表空态均可展示；差值按展示精度归一化正负零；移除前端重复报告查看埋点，并补齐部署迁移、游客开关与联调账号要求。`lint`、`build`、持仓导入测试 **7/7** 通过；真实浏览器 DOM 回归覆盖正常、报告 500、202、错快照、降级、不可用、空表及调仓 ratio/number 微差值，均通过。跨身份缓存仅完成代码检查，未做真实身份切换；ReportView 的真实重新认证交互与像素截图未验证，不宣称覆盖。
 - **V1 历史基线归档（`v1.0.0` / `v1.0.1`）**：双仓保留不可变标签 `v1.0.0`（`getrich@944a192`、`getrich-design@7f57244`，`release/v1` 含 `v1.0.1`）；云端已完成向 V2.0 升级切流。
 - **本机数据库与服务边界**：本机 Docker PG 18.6 保留 `getrich`（63 迁移，68 GB）与 `getrich_v1`（57 迁移，68 GB）；V2 子批 1～4 的所有真库集成与压测/演练均在随机命名一次性隔离库完成并即时清理，未改动本机 `getrich` / `getrich_v1` 与云端准生产库（[D-032](DECISIONS.md#d-032)）。
 - **C0 调研结论（C1/C2 暂缓）**：沪市 `2026-10-01`～`2026-11-25` 共 35 个开市日（Tushare `index_weight` 命中率 1/35 ≈ 2.86%）；米筐 `index_weights_ex('000300.XSHG')` 日度更新且反映调样，属“估算日权重”口径，原件留存仓外 `/Volumes/myssd/data/getrich-validation/c0-index-weights-20261126/`，待产品确认口径后另定。
@@ -77,7 +78,7 @@
 
 - **Python / 工具链**：最低 Python 3.11（开发默认 3.12）；依赖统一用 `uv`；类型检查统一用 `basedpyright`（本地 auto、CI 锁定模式 `CI=true uv run --frozen basedpyright`）；默认 `GETRICH_WORKER_BACKEND=inproc`，CI 默认仅启动 PG（手动 `extra_services` 启 CH/Redis），共用真库测试须标 `xdist_group("shared_pg")`。
 - **数据路径与本机环境（2026-11-25 清理后）**：正式历史 raw 位于仓外 `$RAW_PARQUET_ROOT`（[D-028](DECISIONS.md#d-028)）；旧本机 `getrich`（049）库及 11 月份历史中间验证/回补目录已清理，本机保留 `getrich_v1`/`getrich_v2`、11-19 全库冷备 `getrich-current.dump` 及最新验收目录 `/Volumes/myssd/data/getrich-validation/v2-regression-20261125/`。
-- **未激活/暂停模块**：`apps/web` 在 V1 冻结不部署；`apps/backtest-web` 暂停维护；`packages/gr-agent` 为空占位包。
+- **未激活/暂停模块**：`apps/backtest-web` 暂停维护；`packages/gr-agent` 为空占位包。
 
 ---
 
