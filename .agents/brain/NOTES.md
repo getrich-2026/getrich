@@ -1,7 +1,7 @@
 # GetRich 当前状态
 
 读者：接续任务的 Claude／Codex／Antigravity；维护者也可用它快速定位当前状态。
-最后整理：**2026-12-17**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
+最后整理：**2026-12-19**（Asia/Shanghai）。已完成项已移出或归档至 [2026-11 阶段里程碑归档](../../docs/history/2026-11-milestones-archive.md)，关键长期取舍写入 [DECISIONS.md](DECISIONS.md)。
 
 ## 开始任务
 
@@ -22,6 +22,7 @@
   - **V2.0 能力基线（子批 1～4 + 12-10～12-15 增量收口）**：
     - `057`～`065`（66 迁移）：12 项模型指标（含 L4、16 维风格暴露、模型相关性）、DS06～DS08 全市场自动封存回放 `pa12-universe-v2` 与三只全收益基准对照/Beta、调仓对比、M11 盲点与画像、完整终态冻结、私有 `/report` `InstrumentFactsBlock`、分享脱敏与 `DELETE /share/{token}` 幂等撤销、`GET /snapshots` 分页列表、`GET /instruments/search` 模糊搜索、`gr_tools.notify` 飞书告警、诊断计算复用提速、ETF/期货/期权接入修复及 `065` 期权 Greeks 精度扩展（详见 [D-033](DECISIONS.md#d-033)）。
   - **下一步核心主线**：无感游客内测后端（`069_guest_users.sql`、`POST /v1/auth/guest`、最小权限闭合与 45 天续期原子轮换、`gr-telemetry --include-guests`）及主前端 `apps/web`「持仓诊断 V2 内测专版」阻塞项收口（单飞游客态、禁生产 Mock 降级、V2 金融指标口径与调仓对比修复、隐藏未开放模块与免责声明）已完成本地实现、离线/PG 18 隔离真库验收及双路独立只读审查收口（见 [D-034](DECISIONS.md#d-034)），待提交并推送内测；下一批再补历史列表/软删 UI、公开分享页路由 `/share/:token`、独立登录/注册页与备案后 HTTPS + `APP_ENV=prod` 切流。
+- **2026-12-19 持仓诊断 V2 第二批前端核心指标（report 功能先行交付，登录方案另议）**：已补齐逐股/行业风险对照、逐股事实、Instrument Beta、完整区间对比、回放波动率及 Top1/Top3/Top5 集中度；报告详情通过 react-query 单次请求 `/report?detail=holdings`，身份切换清理查询。`apps/web` 的 `lint` / `build` 与 375px 布局检查通过；随后已用专用注册联调账号和真实 8 股快照连接 `www.getrichlab.cn` 验证，详情请求仅 1 次且返回 200，六类指标均按真实响应渲染；调仓后生成独立 after 快照并各发起 1 次详情请求，30%/10% 新权重及六类指标均正确刷新。线上当前未部署 `/v1/auth/guest`，本地直连受 CORS 限制，本次经临时同源代理验证。
 - **V1 历史基线归档（`v1.0.0` / `v1.0.1`）**：双仓保留不可变标签 `v1.0.0`（`getrich@944a192`、`getrich-design@7f57244`，`release/v1` 含 `v1.0.1`）；云端已完成向 V2.0 升级切流。
 - **本机数据库与服务边界**：本机 Docker PG 18.6 保留 `getrich`（63 迁移，68 GB）与 `getrich_v1`（57 迁移，68 GB）；V2 子批 1～4 的所有真库集成与压测/演练均在随机命名一次性隔离库完成并即时清理，未改动本机 `getrich` / `getrich_v1` 与云端准生产库（[D-032](DECISIONS.md#d-032)）。
 - **C0 调研结论（C1/C2 暂缓）**：沪市 `2026-10-01`～`2026-11-25` 共 35 个开市日（Tushare `index_weight` 命中率 1/35 ≈ 2.86%）；米筐 `index_weights_ex('000300.XSHG')` 日度更新且反映调样，属“估算日权重”口径，原件留存仓外 `/Volumes/myssd/data/getrich-validation/c0-index-weights-20261126/`，待产品确认口径后另定。

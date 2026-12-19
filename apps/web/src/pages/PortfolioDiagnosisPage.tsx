@@ -4,9 +4,10 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { Search, X, ClipboardPaste, Sparkles, GitCompareArrows, PieChart, Trash2 } from 'lucide-react'
 import { allowGuest, diagnosisMock, ensureSession, ReauthRequiredError, switchToGuestSession } from '@/api/auth'
 import { trackDiagnosis } from '@/api/telemetry'
-import { formatApiError, recordReportView, runDiagnosis, searchSymbols } from '@/api/diagnosis'
+import { formatApiError, getDiagnosisReport, recordReportView, runDiagnosis, searchSymbols } from '@/api/diagnosis'
 import type {
   DiagnosisResult,
+  ReportResponse,
   SnapshotRequest,
   SymbolSuggestion,
 } from '@/types/diagnosis'
@@ -46,6 +47,7 @@ function SwitchGuestAction({ error, onSwitched }: { error: unknown; onSwitched?:
   const switchMut = useMutation({
     mutationFn: switchToGuestSession,
     onSuccess: () => {
+      queryClient.removeQueries({ queryKey: ['diagnosis-report'] })
       void queryClient.invalidateQueries({ queryKey: ['diagnosis-session'] })
       void queryClient.invalidateQueries({ queryKey: ['diagnosis-symbol-search'] })
       notifySwitched()
@@ -118,9 +120,47 @@ function newHolding({ instrument_id, symbol, name }: SymbolSuggestion): HoldingR
   return { instrument_id, symbol, name, weight: 1 }
 }
 
-function ReportView({ result }: { result: DiagnosisResult }) {
-  useEffect(() => { recordReportView(result) }, [result])
-  return diagnosisMock ? <MockBadge /> : null
+function useDiagnosisReport(result: DiagnosisResult | null) {
+  const snapshotId = result?.snapshot_id
+  const query = useQuery<ReportResponse, Error>({
+    queryKey: ['diagnosis-report', snapshotId, 'holdings'],
+    queryFn: ({ signal }) => {
+      if (!snapshotId) throw new Error('缺少诊断快照标识')
+      return getDiagnosisReport(snapshotId, { detail: 'holdings', signal })
+    },
+    enabled: Boolean(
+      snapshotId
+      && !diagnosisMock
+      && !result?.mock
+      && (result?.run_status === 'succeeded' || result?.run_status === 'partially_succeeded'),
+    ),
+    staleTime: Infinity,
+    networkMode: 'always',
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
+  useEffect(() => {
+    if (result && query.data) recordReportView(result, query.data)
+  }, [result, query.data])
+  return query
+}
+
+function ReportView({ result, loading, error, onRetry }: {
+  result: DiagnosisResult
+  loading: boolean
+  error: unknown
+  onRetry: () => void
+}) {
+  if (diagnosisMock || result.mock) return <MockBadge />
+  if (loading) return <p role="status" className="mt-4 text-xs text-[var(--gr-text-secondary)]">正在读取持仓风险与逐股事实明细…</p>
+  if (error) return (
+    <div role="alert" className="mt-4 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+      扩展明细读取失败：{formatApiError(error)}。核心诊断结果不受影响。
+      <button type="button" className="ml-2 min-h-11 cursor-pointer px-2 font-semibold underline" onClick={onRetry}>重试</button>
+    </div>
+  )
+  return null
 }
 
 /** 持仓行 → 契约 HoldingItem；诊断计算只提交 symbol + weight。 */
@@ -561,9 +601,9 @@ export default function PortfolioDiagnosisPage() {
         <fieldset disabled={busy || (!diagnosisMock && !session.isSuccess)} className="min-w-0">
           <ModeSwitch mode={mode} onChange={setMode} />
           {mode === 'diagnose' ? (
-            <DiagnoseMode holdings={holdings} setHoldings={setHoldings} sessionEpoch={sessionEpoch} />
+            <DiagnoseMode key={`diagnose-${sessionEpoch}`} holdings={holdings} setHoldings={setHoldings} sessionEpoch={sessionEpoch} />
           ) : (
-            <RebalanceMode holdings={holdings} setHoldings={setHoldings} sessionEpoch={sessionEpoch} />
+            <RebalanceMode key={`rebalance-${sessionEpoch}`} holdings={holdings} setHoldings={setHoldings} sessionEpoch={sessionEpoch} />
           )}
         </fieldset>
       </div>
@@ -584,6 +624,7 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
   const pendingSnapshotId = pendingSnapshot?.epoch === sessionEpoch ? pendingSnapshot.id : null
   const [batchFeedback, setBatchFeedback] = useState<BatchFeedback[]>([])
   const resultsRef = useRef<HTMLDivElement>(null)
+  const reportQuery = useDiagnosisReport(result)
 
   const diagnoseMut = useMutation({
     onMutate: () => setResult(null),
@@ -603,12 +644,6 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
       if (isUnrecoverableSnapshotError(error)) setPendingSnapshot(null)
     },
   })
-
-  useEffect(() => {
-    if (sessionEpoch > 0) diagnoseMut.reset()
-    // 身份切换后清除旧报错；pendingSnapshotId 通过 epoch 匹配自动失效。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionEpoch])
 
   const run = () => {
     const items = toHoldingItems(holdings)
@@ -736,7 +771,12 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
 
       {result && !diagnoseMut.isPending && (
         <div ref={resultsRef} style={{ scrollMarginTop: 16 }}>
-          <ReportView result={result} />
+          <ReportView
+            result={result}
+            loading={reportQuery.isFetching}
+            error={reportQuery.error}
+            onRetry={() => void reportQuery.refetch()}
+          />
           <BatchNotice feedback={batchFeedback} />
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
@@ -753,7 +793,7 @@ function DiagnoseMode({ holdings, setHoldings, sessionEpoch }: {
             </button>
           </div>
 
-          <DiagnosisReport result={result} />
+          <DiagnosisReport result={result} report={reportQuery.data} />
         </div>
       )}
     </div>
@@ -774,6 +814,7 @@ function RebalanceMode({ holdings, setHoldings, sessionEpoch }: {
   const pendingSnapshotId = pendingSnapshot?.epoch === sessionEpoch ? pendingSnapshot.id : null
 
   const afterRows = after ?? holdings
+  const reportQuery = useDiagnosisReport(result)
 
   const compareMut = useMutation({
     onMutate: () => setResult(null),
@@ -808,11 +849,6 @@ function RebalanceMode({ holdings, setHoldings, sessionEpoch }: {
       if (isUnrecoverableSnapshotError(error)) setPendingSnapshot(null)
     },
   })
-
-  useEffect(() => {
-    if (sessionEpoch > 0) compareMut.reset()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionEpoch])
 
   const validBefore = holdings.filter((h) => h.weight > 0).length
   const validAfter = afterRows.filter((h) => h.weight > 0).length
@@ -924,10 +960,15 @@ function RebalanceMode({ holdings, setHoldings, sessionEpoch }: {
       {/* 推演结果：before/after 已作为两个独立 plan 提交，展示调整后报告。 */}
       {result && (
         <div className="fade-in" style={{ marginTop: 16 }}>
-          <ReportView result={result} />
+          <ReportView
+            result={result}
+            loading={reportQuery.isFetching}
+            error={reportQuery.error}
+            onRetry={() => void reportQuery.refetch()}
+          />
           <ComparisonCard result={result} />
           <h2 className="mt-5 font-bold">调整后组合 · 诊断报告</h2>
-          <DiagnosisReport result={result} planId="after" showPublicationAlert={false} />
+          <DiagnosisReport result={result} report={reportQuery.data} planId="after" showPublicationAlert={false} />
         </div>
       )}
     </div>
