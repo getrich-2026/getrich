@@ -122,22 +122,26 @@ export async function searchSymbols(keyword?: string): Promise<SymbolSuggestion[
   return res.items.map((item) => ({ ...item, asset_type: 'stock' }))
 }
 
-export function getDiagnosisReport(snapshotId: string, userLevel: UserLevel = 'pro') {
+export interface DiagnosisReportOptions {
+  userLevel?: UserLevel
+  detail?: 'holdings'
+  signal?: AbortSignal
+}
+
+export function getDiagnosisReport(snapshotId: string, options: DiagnosisReportOptions = {}) {
+  const { userLevel = 'pro', detail, signal } = options
   return http.get<ReportResponse>(`/diagnosis/snapshots/${snapshotId}/report`, {
-    params: { user_level: userLevel },
+    params: { user_level: userLevel, detail },
+    signal,
   })
 }
 
 const viewed = new Set<string>()
-const inFlight = new Set<string>()
 
-export function recordReportView(result: DiagnosisResult) {
+/** 报告请求由 react-query 统一完成；此处只在成功取得同一快照报告后去重记账。 */
+export function recordReportView(result: DiagnosisResult, report: ReportResponse) {
   const id = result.snapshot_id
-  if (diagnosisMock || result.mock || viewed.has(id) || inFlight.has(id)) return
+  if (diagnosisMock || result.mock || viewed.has(id) || report.snapshot_id !== id) return
   if (result.run_status !== 'succeeded' && result.run_status !== 'partially_succeeded') return
-  inFlight.add(id)
-  void getDiagnosisReport(id)
-    .then(() => { viewed.add(id) })
-    .catch(() => console.warn('Diagnosis report view failed'))
-    .finally(() => { inFlight.delete(id) })
+  viewed.add(id)
 }

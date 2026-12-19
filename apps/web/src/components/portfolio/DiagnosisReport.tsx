@@ -3,19 +3,26 @@ import { Fragment } from 'react'
 import type {
   DiagnosisResult,
   DrawdownDetail,
+  HoldingRiskComparisonBlock,
+  InstrumentBeta,
+  InstrumentFactsBlock,
   MetricValue,
+  PeriodComparison,
   PlanResult,
+  ReportResponse,
   RiskSourceShare,
   SectionResult,
   TopNItem,
 } from '@/types/diagnosis'
 import {
+  findComparisonBlock,
   resolveCorrelationMatrix,
   metricValue,
   pickTopN,
   resolveMethodMetric,
   sectionValue,
 } from '@/types/diagnosis'
+import { IndustryTable, StockTable } from '@/components/diagnosis/HoldingsReport'
 import PortfolioEquityChart from './PortfolioEquityChart'
 
 const pct = (x: number, d = 1) => `${(x * 100).toFixed(d)}%`
@@ -298,22 +305,27 @@ const PUBLICATION_LABELS: Record<'available' | 'invalidated' | 'unpublished', st
   unpublished: '未发布',
 }
 
-/** 同时支持 Apifox 的 topn 数值和线上的 TopNItem[]，并保留 actual_count 避免单只误导。 */
-function topThreeDetail(m: MetricValue<number | TopNItem[]>): {
+/** 同时支持 Apifox 的 top3 数值和线上的 TopNItem[]，并保留 actual_count 避免单只误导。 */
+function topNDetail(m: MetricValue<number | TopNItem[]>, n: 1 | 3 | 5): {
   metric: MetricValue<number>
   sub?: string
 } {
+  const label = n === 1 ? '第一大持仓' : `前 ${n} 大持仓`
   if (m.status === 'unavailable') return { metric: m }
-  if (typeof m.value === 'number') return { metric: { ...m, value: m.value } }
-  const top3 = pickTopN(m.value, 3)
-  if (!top3) {
+  if (typeof m.value === 'number') {
+    return n === 3
+      ? { metric: { ...m, value: m.value } }
+      : { metric: { status: 'unavailable', reason_code: 'data_not_validated', reason: `${label}指标缺失` } }
+  }
+  const item = pickTopN(m.value, n)
+  if (!item) {
     return {
-      metric: { status: 'unavailable', reason_code: 'data_not_validated', reason: '前 3 大持仓指标缺失' },
+      metric: { status: 'unavailable', reason_code: 'data_not_validated', reason: `${label}指标缺失` },
     }
   }
   return {
-    metric: { ...m, value: top3.weight },
-    sub: top3.actual_count < top3.n ? `实际仅 ${top3.actual_count} 只有效持仓` : undefined,
+    metric: { ...m, value: item.weight },
+    sub: item.actual_count < item.n ? `实际仅 ${item.actual_count} 只有效持仓` : undefined,
   }
 }
 
@@ -484,12 +496,239 @@ function methodLabel(method: string | null, fallback: boolean) {
   return method === 'forward' ? '模型口径' : method ?? '口径不可用'
 }
 
+function MetricTableValue({ metric, format }: {
+  metric: MetricValue<number>
+  format: (value: number) => string
+}) {
+  if (metric.status === 'unavailable') {
+    return (
+      <div className="max-w-[180px] text-right text-[10px] text-[var(--gr-text-tertiary)]">
+        <div>不可用</div>
+        <div className="mt-0.5 leading-4">{metric.reason}</div>
+      </div>
+    )
+  }
+  return (
+    <div className="max-w-[180px] text-right tabular-nums">
+      <div className="inline-flex flex-wrap items-center justify-end gap-1">
+        <span>{format(metric.value)}</span>
+        <DegradedBadge metric={metric} />
+      </div>
+      {metric.status === 'degraded' && (
+        <div className="mt-0.5 text-[10px] leading-4 text-amber-800">{metric.reason}</div>
+      )}
+    </div>
+  )
+}
+
+function findInstrumentFactsBlock(
+  report: ReportResponse | undefined,
+  planId: string,
+): InstrumentFactsBlock | null {
+  const section = report?.sections.find(
+    item => item.plan_id === planId && item.kind === 'instrument' && item.section_id === `${planId}:instrument`,
+  )
+  if (!section || section.content.status !== 'ready') return null
+  return section.content.value.find(block => block.type === 'instrument_facts') ?? null
+}
+
+function InstrumentFactsDetail({ block }: { block: InstrumentFactsBlock | null }) {
+  if (!block) return null
+  return (
+    <details className="mt-4 border-t border-[var(--gr-border-light)] pt-3" open={block.items.length <= 5}>
+      <summary className="min-h-11 cursor-pointer py-2 text-xs font-semibold text-[var(--gr-text-secondary)]">
+        逐股估值与基本面事实（{block.items.length} 只）
+      </summary>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[980px] text-left text-xs">
+          <thead className="text-[var(--gr-text-tertiary)]">
+            <tr className="border-b border-[var(--gr-border-light)]">
+              <th className="py-2 pr-3">代码／名称</th>
+              <th className="py-2 pr-3">行业</th>
+              <th className="py-2 pr-3 text-right">总市值</th>
+              <th className="py-2 pr-3 text-right">PB</th>
+              <th className="py-2 pr-3">估值日期</th>
+              <th className="py-2 pr-3 text-right">ROE</th>
+              <th className="py-2 pr-3">ROE 报告年度</th>
+              <th className="py-2">ROE 公告日期</th>
+            </tr>
+          </thead>
+          <tbody>
+            {block.items.map(row => (
+              <tr key={row.instrument_id} className="border-t border-[var(--gr-border-light)]">
+                <td className="py-2 pr-3">
+                  <div className="font-mono text-[11px]">{row.symbol}</div>
+                  <div>{row.name}</div>
+                </td>
+                <td className="py-2 pr-3">
+                  {row.facts.industry_name || '未提供'}
+                  {row.facts.industry_code && <span className="ml-1 font-mono text-[10px]">{row.facts.industry_code}</span>}
+                </td>
+                <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.total_mv_yi} format={value => `${num(value, 2)} 亿`} /></div></td>
+                <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.pb} format={value => num(value, 2)} /></div></td>
+                <td className="py-2 pr-3">{row.facts.valuation_date ?? '未提供'}</td>
+                <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.roe} format={value => pct(value, 2)} /></div></td>
+                <td className="py-2 pr-3">{row.facts.roe_report_year ?? '未提供'}</td>
+                <td className="py-2">{row.facts.roe_ann_date ?? '未提供'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  )
+}
+
+function InstrumentBetaDetail({ metric, nameOf }: {
+  metric: MetricValue<InstrumentBeta[]>
+  nameOf: (id: number) => string
+}) {
+  return (
+    <details className="mt-4 border-t border-[var(--gr-border-light)] pt-3">
+      <summary className="min-h-11 cursor-pointer py-2 text-xs font-semibold text-[var(--gr-text-secondary)]">
+        逐股历史波动率、Beta 与基准相关性
+        {metric.status !== 'unavailable' && `（${metric.value.length} 只）`}
+      </summary>
+      {metric.status === 'unavailable' ? (
+        <p className="text-xs text-[var(--gr-text-tertiary)]">不可用（{metric.reason_code}）：{metric.reason}</p>
+      ) : metric.value.length === 0 ? (
+        <p className="text-xs text-[var(--gr-text-tertiary)]">暂无逐股 Beta 数据。</p>
+      ) : (
+        <>
+          {metric.status === 'degraded' && (
+            <p className="mb-2 text-xs text-amber-800">降级说明（{metric.reason_code}）：{metric.reason}</p>
+          )}
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] text-left text-xs">
+              <thead className="text-[var(--gr-text-tertiary)]">
+                <tr className="border-b border-[var(--gr-border-light)]">
+                  <th className="py-2 pr-3">标的</th>
+                  <th className="py-2 pr-3 text-right">历史年化波动率</th>
+                  <th className="py-2 pr-3 text-right">Beta</th>
+                  <th className="py-2 text-right">与基准相关性</th>
+                </tr>
+              </thead>
+              <tbody>
+                {metric.value.map(row => (
+                  <tr key={row.instrument_id} className="border-t border-[var(--gr-border-light)]">
+                    <td className="py-2 pr-3">{nameOf(row.instrument_id)}</td>
+                    <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.historical_volatility} format={value => pct(value, 2)} /></div></td>
+                    <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.beta} format={value => num(value, 3)} /></div></td>
+                    <td className="py-2"><div className="flex justify-end"><MetricTableValue metric={row.benchmark_correlation} format={value => num(value, 3)} /></div></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </details>
+  )
+}
+
+function PeriodComparisonDetail({ metric }: {
+  metric: MetricValue<PeriodComparison> | null | undefined
+}) {
+  return (
+    <div className="mt-4 border-t border-[var(--gr-border-light)] pt-4">
+      <h4 className="mb-3 text-xs font-semibold text-[var(--gr-text-secondary)]">同窗累计收益对照</h4>
+      {!metric ? (
+        <p className="text-xs text-[var(--gr-text-tertiary)]">该历史快照未包含同期收益对照字段。</p>
+      ) : metric.status === 'unavailable' ? (
+        <p className="text-xs text-[var(--gr-text-tertiary)]">暂不可用（{metric.reason_code}）：{metric.reason}</p>
+      ) : (
+        <>
+          <div className="grid gap-2.5 sm:grid-cols-3">
+            <MetricStat
+              label="组合累计简单收益"
+              m={{ ...metric, value: metric.value.portfolio_simple_return }}
+              fmt={value => pct(value, 2)}
+            />
+            <MetricStat
+              label={`基准累计简单收益 · ${metric.value.benchmark_name}`}
+              m={{ ...metric, value: metric.value.benchmark_simple_return }}
+              fmt={value => pct(value, 2)}
+            />
+            <MetricStat
+              label="收益差（组合 − 基准）"
+              m={{ ...metric, value: metric.value.return_difference }}
+              fmt={value => signed(value, item => `${(item * 100).toFixed(2)} 个百分点`)}
+            />
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-[var(--gr-text-tertiary)]">
+            基准 {metric.value.benchmark_name}（{metric.value.benchmark_symbol}） · 版本 {metric.value.benchmark_version}
+            {' · '}实际首末收盘 {metric.window_actual?.start ?? '—'} ～ {metric.window_actual?.end ?? '—'}
+            {' · '}匹配交易日收益数 {metric.sample_count ?? '—'}
+          </p>
+          {metric.status === 'degraded' && (
+            <p className="mt-1 text-xs text-amber-800">降级说明（{metric.reason_code}）：{metric.reason}</p>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+function HoldingRiskDetail({ comparison }: { comparison: HoldingRiskComparisonBlock | null }) {
+  if (!comparison) return null
+  const stocks = comparison.stocks
+  const industries = comparison.industries
+  return (
+    <div className="mt-4 border-t border-[var(--gr-border-light)] pt-4">
+      <h4 className="text-xs font-semibold text-[var(--gr-text-secondary)]">仓位与模型风险贡献对照</h4>
+      {comparison.headline && <p className="mt-2 text-xs leading-5">{comparison.headline}</p>}
+      <p className="mt-1 text-[11px] leading-5 text-[var(--gr-text-tertiary)]">
+        模型 {comparison.model_id || '未取得'} · 模型日 {comparison.model_date || '—'} · run {comparison.model_run_id || '—'}
+      </p>
+      {comparison.calibrated === false && (
+        <p className="mt-2 rounded-md bg-amber-50 p-2 text-xs text-amber-900">
+          当前风险份额基于已准入的供应商单日风险模型截面计算，全区间校准尚未完成，仅供仓位与风险结构核对。
+        </p>
+      )}
+      {comparison.quantized_zero_count > 0 && (
+        <p className="mt-2 text-[11px] leading-5 text-[var(--gr-text-tertiary)]">
+          另有 {comparison.quantized_zero_count} 只极小正权重证券（合计原始份额 {comparison.quantized_zero_weight}）按模型 8 位精度量化为 0，未纳入对照。
+        </p>
+      )}
+      {stocks.status === 'unavailable' ? (
+        <p className="mt-3 text-xs text-[var(--gr-text-tertiary)]">逐股对照不可用（{stocks.reason_code}）：{stocks.reason}</p>
+      ) : (
+        <details className="mt-3" open={stocks.value.length <= 10}>
+          <summary className="min-h-11 cursor-pointer py-2 text-xs font-semibold">
+            查看全部逐股与行业仓位风险明细（{stocks.value.length} 只）
+          </summary>
+          {stocks.status === 'degraded' && (
+            <p className="mb-2 text-xs text-amber-800">逐股对照降级（{stocks.reason_code}）：{stocks.reason}</p>
+          )}
+          <p className="mb-2 text-[11px] leading-5 text-[var(--gr-text-tertiary)]">
+            差值为负表示风险贡献低于资金权重；风险贡献份额本身为负才表示该标的抵消部分组合风险。
+          </p>
+          <StockTable rows={stocks.value} />
+          <h5 className="mb-2 mt-5 text-xs font-semibold text-[var(--gr-text-secondary)]">行业仓位与风险贡献对照</h5>
+          {industries.status === 'unavailable' ? (
+            <p className="text-xs text-[var(--gr-text-tertiary)]">行业对照不可用（{industries.reason_code}）：{industries.reason}</p>
+          ) : (
+            <>
+              <IndustryTable rows={industries.value} />
+              {industries.status === 'degraded' && (
+                <p className="mt-2 text-xs text-amber-800">行业对照降级（{industries.reason_code}）：{industries.reason}</p>
+              )}
+            </>
+          )}
+        </details>
+      )}
+    </div>
+  )
+}
+
 export default function DiagnosisReport({
   result,
+  report,
   planId,
   showPublicationAlert = true,
 }: {
   result: DiagnosisResult
+  report?: ReportResponse
   planId?: string
   showPublicationAlert?: boolean
 }) {
@@ -510,7 +749,11 @@ export default function DiagnosisReport({
   const replay = history?.replay ? metricValue(history.replay) : null
   const periodComparison = history?.period_comparison ? metricValue(history.period_comparison) : null
   const volatility = risk && resolveMethodMetric(risk.volatility)
-  const top3 = exposure ? topThreeDetail(exposure.topn) : null
+  const top1 = exposure ? topNDetail(exposure.topn, 1) : null
+  const top3 = exposure ? topNDetail(exposure.topn, 3) : null
+  const top5 = exposure ? topNDetail(exposure.topn, 5) : null
+  const instrumentFactsBlock = findInstrumentFactsBlock(report, plan.plan_id)
+  const holdingRiskComparison = findComparisonBlock(report, plan.plan_id)
   const hasNegativeRiskContrib = Boolean(
     risk
     && risk.risk_contribution_ratio.status !== 'unavailable'
@@ -548,7 +791,9 @@ export default function DiagnosisReport({
               display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',
               gap: 10, marginBottom: 16,
             }}>
+              <MetricStat label="第一大持仓占比" m={top1?.metric} fmt={(x) => pct(x)} sub={top1?.sub} />
               <MetricStat label="前 3 大占比" m={top3?.metric} fmt={(x) => pct(x)} sub={top3?.sub} />
+              <MetricStat label="前 5 大占比" m={top5?.metric} fmt={(x) => pct(x)} sub={top5?.sub} />
               <MetricStat label="HHI 集中度" m={exposure.hhi} fmt={(x) => num(x, 3)} />
               <MetricStat label="名义持仓数 L1" m={exposure.l1_count} fmt={(x) => num(x, 0)} />
               <MetricStat label="权重有效持仓数 L2" m={exposure.l2_effective_count} />
@@ -586,6 +831,7 @@ export default function DiagnosisReport({
             </div>
           </div>
         )}
+        <InstrumentFactsDetail block={instrumentFactsBlock} />
       </Card>
 
       <SectionTitle no="SECTION 2" title="分散度与相关性" sub="L4 衡量正交风险源方差集中度，数值越大不代表越分散。" />
@@ -640,12 +886,16 @@ export default function DiagnosisReport({
       <SectionTitle no="SECTION 3" title="风险画像" sub="只描述风险，不构成加减仓建议" />
       <Card>
         {risk ? (
-          <div style={{
-            display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',
-            gap: 10, marginBottom: 16,
-          }}>
-            <MetricStat label="年化波动率" m={volatility?.metric} fmt={pct} sub={volatility ? methodLabel(volatility.method, volatility.isFallback) : undefined} />
-          </div>
+          <>
+            <div style={{
+              display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',
+              gap: 10, marginBottom: 16,
+            }}>
+              <MetricStat label="年化波动率" m={volatility?.metric} fmt={pct} sub={volatility ? methodLabel(volatility.method, volatility.isFallback) : undefined} />
+            </div>
+            <HoldingRiskDetail comparison={holdingRiskComparison} />
+            <InstrumentBetaDetail metric={risk.instrument_betas} nameOf={nameOf} />
+          </>
         ) : <div style={{ marginBottom: 12 }}><SectionPlaceholder section={plan.section_b} /></div>}
         {history ? (
           <div style={{
@@ -653,6 +903,7 @@ export default function DiagnosisReport({
             gap: 10, marginBottom: 4,
           }}>
             <MetricStat label="组合 Beta" m={history.portfolio_beta} sub={betaSub} />
+            <MetricStat label="回放年化波动率" m={history.replay_volatility} fmt={value => pct(value, 2)} sub="买入持有历史回放" />
             <MetricStat
               label="最大回撤"
               m={drawdownMetric(history.max_drawdown)}
@@ -666,6 +917,7 @@ export default function DiagnosisReport({
         ) : <SectionPlaceholder section={plan.section_c} />}
         {replay && <PortfolioEquityChart replay={replay} nameOf={nameOf} />}
         {history?.replay.status === 'unavailable' && <p className="my-3 text-xs">回放不可用：{history.replay.reason}</p>}
+        {history && <PeriodComparisonDetail metric={history.period_comparison} />}
         <div className="mt-4 grid gap-5 md:grid-cols-2">
           {risk && <SignedBars title="风险贡献占比" m={risk.risk_contribution_ratio} labels={instrumentLabels} format={pct} />}
           {history && <SignedBars title="收益归因" m={history.return_attribution} format={pct} />}
