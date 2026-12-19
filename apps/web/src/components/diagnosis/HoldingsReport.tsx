@@ -11,6 +11,7 @@ import type {
   ReportResponse,
   SectionResult,
 } from '@/types/diagnosis'
+import { findComparisonBlock } from '@/types/diagnosis'
 
 const PANEL = 'rounded-xl border border-[var(--gr-border)] bg-[var(--gr-bg-card)] p-5'
 
@@ -25,26 +26,9 @@ function formatSignedPercentagePoints(value: number, decimals = 1): string {
 }
 
 function gapTone(value: number): string {
-  if (value > 1e-6) return 'text-amber-400 font-medium'
-  if (value < -1e-6) return 'text-emerald-400 font-medium'
+  if (value > 1e-6) return 'text-amber-700 font-medium'
+  if (value < -1e-6) return 'text-emerald-700 font-medium'
   return 'text-[var(--gr-text-secondary)]'
-}
-
-function findComparisonBlock(
-  report: ReportResponse | undefined,
-  planId: string,
-): HoldingRiskComparisonBlock | null {
-  if (!report) return null
-  const riskSection = report.sections.find(
-    sec => sec.plan_id === planId && sec.kind === 'risk' && sec.section_id === `${planId}:risk`,
-  )
-  if (!riskSection || riskSection.content.status !== 'ready') return null
-  for (const block of riskSection.content.value) {
-    if (block.type === 'holding_risk_comparison') {
-      return block
-    }
-  }
-  return null
 }
 
 function ModelDetailMetric({
@@ -73,7 +57,7 @@ function ModelDetailMetric({
   )
 }
 
-function StockTable({ rows }: { rows: HoldingRiskStockRow[] }) {
+export function StockTable({ rows }: { rows: HoldingRiskStockRow[] }) {
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[540px] text-left text-sm">
@@ -104,7 +88,7 @@ function StockTable({ rows }: { rows: HoldingRiskStockRow[] }) {
   )
 }
 
-function IndustryTable({ rows }: { rows: HoldingRiskIndustryRow[] }) {
+export function IndustryTable({ rows }: { rows: HoldingRiskIndustryRow[] }) {
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[500px] text-left text-sm">

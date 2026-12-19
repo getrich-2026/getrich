@@ -601,6 +601,18 @@ export interface HoldingRiskComparisonBlock {
   calibrated: boolean | null
 }
 
+export interface InstrumentFactRow {
+  instrument_id: number
+  symbol: string
+  name: string
+  facts: InstrumentFacts
+}
+
+export interface InstrumentFactsBlock {
+  type: 'instrument_facts'
+  items: InstrumentFactRow[]
+}
+
 export type ReportBlock =
   | { type: 'text'; text: string }
   | { type: 'metric_cards'; items: MetricCardItem[] }
@@ -613,6 +625,7 @@ export type ReportBlock =
   | { type: 'correlation_matrix'; labels: Record<string, string>; values: CorrelationBlock }
   | { type: 'holdings'; input: PlanInputSummary }
   | { type: 'replay_chart'; values: MetricValue<ReplaySeries>; stats_window: DateRange | null }
+  | InstrumentFactsBlock
   | HoldingRiskComparisonBlock
 
 export type ReportSectionKind =
@@ -697,6 +710,17 @@ export function sectionValue<T>(sec: SectionResult<T>): T | null {
 
 export function metricValue<T>(m: MetricValue<T>): T | null {
   return m.status === 'unavailable' ? null : m.value
+}
+
+export function findComparisonBlock(
+  report: ReportResponse | undefined,
+  planId: string,
+): HoldingRiskComparisonBlock | null {
+  const section = report?.sections.find(
+    item => item.plan_id === planId && item.kind === 'risk' && item.section_id === `${planId}:risk`,
+  )
+  if (!section || section.content.status !== 'ready') return null
+  return section.content.value.find(block => block.type === 'holding_risk_comparison') ?? null
 }
 
 /** 主口径不可用时取首个有值的口径。全部不可用时保留原因。 */
