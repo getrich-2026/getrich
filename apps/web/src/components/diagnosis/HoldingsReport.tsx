@@ -20,9 +20,9 @@ function formatPercent(value: number, decimals = 1): string {
 }
 
 function formatSignedPercentagePoints(value: number, decimals = 1): string {
-  const pp = value * 100
-  const sign = pp > 0 ? '+' : ''
-  return `${sign}${pp.toFixed(decimals)} 个百分点`
+  const rounded = Number((value * 100).toFixed(decimals))
+  const sign = rounded > 0 ? '+' : ''
+  return `${sign}${rounded.toFixed(decimals)} 个百分点`
 }
 
 function gapTone(value: number): string {
@@ -58,6 +58,9 @@ function ModelDetailMetric({
 }
 
 export function StockTable({ rows }: { rows: HoldingRiskStockRow[] }) {
+  if (rows.length === 0) {
+    return <p className="rounded-md border border-dashed border-[var(--gr-border)] p-3 text-xs text-[var(--gr-text-secondary)]">暂无逐股仓位与风险贡献数据。</p>
+  }
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[540px] text-left text-sm">
@@ -89,6 +92,9 @@ export function StockTable({ rows }: { rows: HoldingRiskStockRow[] }) {
 }
 
 export function IndustryTable({ rows }: { rows: HoldingRiskIndustryRow[] }) {
+  if (rows.length === 0) {
+    return <p className="rounded-md border border-dashed border-[var(--gr-border)] p-3 text-xs text-[var(--gr-text-secondary)]">暂无行业仓位与风险贡献数据。</p>
+  }
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[500px] text-left text-sm">
@@ -555,7 +561,7 @@ export function HoldingsReport({
         <PlanHoldingReportCard
           key={plan.plan_id}
           plan={plan}
-          comparison={findComparisonBlock(report, plan.plan_id)}
+          comparison={findComparisonBlock(report, plan.plan_id, result.snapshot_id)}
           quality={qualityByPlan.get(plan.plan_id)}
           asOfDate={result.as_of_date}
           statsWindow={result.options.stats_window}
