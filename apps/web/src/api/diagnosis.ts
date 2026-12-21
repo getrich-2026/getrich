@@ -1,5 +1,7 @@
 import axios from 'axios'
-import { diagnosisMock, rateLimitMessage } from './auth'
+import {
+  demoUserId, diagnosisMock, getIdentitySnapshot, rateLimitMessage, SessionChangedError, syncIdentityFromStorage,
+} from './auth'
 import { http } from './client'
 import type {
   DiagnosisResult,
@@ -11,6 +13,30 @@ import type {
   SnapshotRequest,
   SymbolSuggestion,
 } from '@/types/diagnosis'
+
+export interface RequestIdentityBinding {
+  expectedIdentity: string
+  expectedEpoch: number
+}
+
+export function captureRequestBinding(requiredEpoch?: number): RequestIdentityBinding | undefined {
+  if (diagnosisMock || demoUserId) return
+  syncIdentityFromStorage()
+  const snap = getIdentitySnapshot()
+  if (snap.identityState !== 'known' || snap.identity === null
+    || (requiredEpoch !== undefined && snap.epoch !== requiredEpoch)) throw new SessionChangedError()
+  return { expectedIdentity: snap.identity, expectedEpoch: snap.epoch }
+}
+
+export function assertRequestBinding(binding?: RequestIdentityBinding) {
+  if (binding && captureRequestBinding(binding.expectedEpoch)?.expectedIdentity !== binding.expectedIdentity) {
+    throw new SessionChangedError()
+  }
+}
+
+function bindingConfig(binding?: RequestIdentityBinding) {
+  return { _expectedIdentity: binding?.expectedIdentity, _expectedEpoch: binding?.expectedEpoch }
+}
 
 const POLL_INTERVAL_MS = 1000
 const MAX_POLL_COUNT = 60
@@ -74,18 +100,21 @@ function isProgress(
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 /** 提交诊断请求。每次用户主动提交使用新的幂等键。 */
-export function postDiagnosisSnapshot(req: SnapshotRequest): Promise<SnapshotAccepted> {
+export function postDiagnosisSnapshot(req: SnapshotRequest, binding = captureRequestBinding()): Promise<SnapshotAccepted> {
   return http.post<SnapshotAccepted>('/diagnosis/snapshots', req, {
+    ...bindingConfig(binding),
     headers: { 'Idempotency-Key': generateIdempotencyKey() },
   })
 }
 
 /** 读取全量结果；202/pending/running 时按文档轮询，终态（含 failed）直接返回。 */
-export async function getDiagnosisResult(snapshotId: string): Promise<DiagnosisResult> {
+export async function getDiagnosisResult(snapshotId: string, binding = captureRequestBinding()): Promise<DiagnosisResult> {
   for (let attempt = 0; attempt < MAX_POLL_COUNT; attempt += 1) {
+    assertRequestBinding(binding)
     const result = await http.get<DiagnosisResult | SnapshotProgress>(
-      `/diagnosis/snapshots/${snapshotId}/result`,
+      `/diagnosis/snapshots/${snapshotId}/result`, bindingConfig(binding),
     )
+    assertRequestBinding(binding)
     if (!isProgress(result)) return result
     await wait(POLL_INTERVAL_MS)
   }
@@ -102,23 +131,27 @@ export interface RunDiagnosisOptions {
 export async function runDiagnosis(
   req: SnapshotRequest,
   options?: RunDiagnosisOptions,
+  binding = captureRequestBinding(),
 ): Promise<DiagnosisResult> {
   if (import.meta.env.DEV && diagnosisMock) {
     return (await import('@/mocks/diagnosisMock')).mockDiagnosisSnapshot(req)
   }
+  assertRequestBinding(binding)
   const snapshotId = options?.existingSnapshotId
-    ?? (await postDiagnosisSnapshot(req)).snapshot_id
+    ?? (await postDiagnosisSnapshot(req, binding)).snapshot_id
+  assertRequestBinding(binding)
   if (!options?.existingSnapshotId) options?.onAccepted?.(snapshotId)
-  return getDiagnosisResult(snapshotId)
+  return getDiagnosisResult(snapshotId, binding)
 }
 
-export async function searchSymbols(keyword?: string): Promise<SymbolSuggestion[]> {
+export async function searchSymbols(keyword?: string, binding = captureRequestBinding(), signal?: AbortSignal): Promise<SymbolSuggestion[]> {
   if (import.meta.env.DEV && diagnosisMock) {
     return (await import('@/mocks/diagnosisMock')).mockSearchSymbols(keyword)
   }
   const res = await http.get<{ items: Array<Omit<SymbolSuggestion, 'asset_type'>> }>(
-    '/diagnosis/instruments/search', { params: { q: keyword ?? '', limit: 20 } },
+    '/diagnosis/instruments/search', { ...bindingConfig(binding), signal, params: { q: keyword ?? '', limit: 20 } },
   )
+  assertRequestBinding(binding)
   return res.items.map((item) => ({ ...item, asset_type: 'stock' }))
 }
 
@@ -131,13 +164,101 @@ export interface DiagnosisReportOptions {
 export async function getDiagnosisReport(
   snapshotId: string,
   options: DiagnosisReportOptions = {},
+  binding = captureRequestBinding(),
 ): Promise<ReportResponse> {
   const { userLevel = 'pro', detail, signal } = options
-  const report = await http.get<ReportResponse | SnapshotProgress>(
+  const report = await http.get<unknown>(
     `/diagnosis/snapshots/${snapshotId}/report`,
-    { params: { user_level: userLevel, detail }, signal },
+    { ...bindingConfig(binding), params: { user_level: userLevel, detail }, signal },
   )
-  // 202 仍是进度响应，不能当作完整报告交给 sections 渲染；由现有错误态提供手动重试。
-  if (isProgress(report)) throw new Error('报告仍在生成中，请稍后重试')
-  return report
+  assertRequestBinding(binding)
+  return validateReportResponse(report, snapshotId)
+}
+
+type Fields = Record<string, unknown>
+const CONFIDENCE_LEVELS = new Set(['high', 'medium', 'low'])
+
+function isObject(value: unknown): value is Fields {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+const isString = (value: unknown): value is string => typeof value === 'string'
+const nullableString = (value: unknown) => value === null || isString(value)
+const optionalString = (value: unknown) => value === undefined || nullableString(value)
+const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+const isRatio = (value: unknown) => isFiniteNumber(value) && value >= 0 && value <= 1
+const hasReason = (value: Fields) => isString(value.reason_code) && isString(value.reason)
+
+function isMetric(metric: unknown, valueGuard: (value: unknown) => boolean): boolean {
+  if (!isObject(metric)) return false
+  if (metric.status === 'unavailable') return hasReason(metric)
+  if (!isString(metric.method) || !valueGuard(metric.value)) return false
+  const confidence = isString(metric.confidence) && CONFIDENCE_LEVELS.has(metric.confidence)
+  if (metric.status === 'ok') return metric.confidence === undefined || confidence
+  return metric.status === 'degraded' && confidence && hasReason(metric)
+}
+
+function hasInstrument(row: Fields) {
+  return Number.isInteger(row.instrument_id) && isString(row.symbol) && isString(row.name)
+}
+
+function isFactRow(row: unknown) {
+  if (!isObject(row) || !hasInstrument(row) || !isObject(row.facts)) return false
+  const facts = row.facts
+  return optionalString(facts.industry_code) && optionalString(facts.industry_name)
+    && 'valuation_date' in facts && nullableString(facts.valuation_date)
+    && 'roe_report_year' in facts && (facts.roe_report_year === null || Number.isInteger(facts.roe_report_year))
+    && 'roe_ann_date' in facts && nullableString(facts.roe_ann_date)
+    && isMetric(facts.total_mv_yi, isFiniteNumber) && isMetric(facts.pb, isFiniteNumber)
+    && isMetric(facts.roe, isFiniteNumber)
+}
+
+function isRiskRow(row: unknown): row is Fields {
+  return isObject(row) && isRatio(row.capital_weight)
+    && isFiniteNumber(row.risk_share) && isFiniteNumber(row.risk_share_minus_weight)
+}
+
+function isBlock(block: unknown) {
+  if (!isObject(block) || !isString(block.type)) return false
+  if (block.type === 'instrument_facts') return Array.isArray(block.items) && block.items.every(isFactRow)
+  if (block.type !== 'holding_risk_comparison') return true
+  const count = block.quantized_zero_count
+  return optionalString(block.headline) && optionalString(block.model_id)
+    && optionalString(block.model_date) && optionalString(block.model_run_id)
+    && (block.calibrated == null || typeof block.calibrated === 'boolean')
+    && (count === undefined || (typeof count === 'number' && Number.isInteger(count) && count >= 0))
+    && (block.quantized_zero_weight === undefined || isString(block.quantized_zero_weight))
+    && isMetric(block.stocks, rows => Array.isArray(rows)
+      && rows.every(row => isRiskRow(row) && hasInstrument(row)))
+    && isMetric(block.industries, rows => Array.isArray(rows)
+      && rows.every(row => isRiskRow(row) && isString(row.industry_code) && isString(row.industry_name)))
+}
+
+function isSection(section: unknown) {
+  if (!isObject(section) || !isString(section.section_id) || !isString(section.kind)
+    || !nullableString(section.plan_id) || !isObject(section.content)) return false
+  const content = section.content
+  if (content.status === 'unavailable') return hasReason(content)
+  if (content.status === 'failed') {
+    return isObject(content.error) && isString(content.error.code) && isString(content.error.message)
+  }
+  return content.status === 'ready' && Array.isArray(content.value) && content.value.every(isBlock)
+}
+
+function isReport(raw: unknown, snapshotId: string): raw is ReportResponse {
+  return isObject(raw) && raw.snapshot_id === snapshotId
+    && (raw.run_status === 'succeeded' || raw.run_status === 'partially_succeeded' || raw.run_status === 'failed')
+    && Array.isArray(raw.disclosures) && raw.disclosures.every(isString)
+    && Array.isArray(raw.sections) && raw.sections.every(isSection)
+}
+
+/** 只校验私有详情页消费的字段，允许默认报告省略扩展块。 */
+export function validateReportResponse(raw: unknown, expectedSnapshotId: string): ReportResponse {
+  if (isObject(raw) && (raw.run_status === 'pending' || raw.run_status === 'running')) {
+    throw new Error('报告仍在生成中，请稍后重试')
+  }
+  if (!isReport(raw, expectedSnapshotId)) throw new Error('扩展报告数据结构异常，请稍后重试')
+  return raw
 }

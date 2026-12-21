@@ -1,5 +1,6 @@
 /** 持仓诊断报告按方案展示三态指标，数据与口径均取自快照。 */
 import { Fragment } from 'react'
+import { diagnosisMock } from '@/api/auth'
 import type {
   CalculationHolding,
   DiagnosisResult,
@@ -25,7 +26,7 @@ import {
   resolveMethodMetric,
   sectionValue,
 } from '@/types/diagnosis'
-import { IndustryTable, StockTable } from '@/components/diagnosis/HoldingsReport'
+import { IndustryLabel, IndustryTable, StockTable } from '@/components/diagnosis/HoldingsReport'
 import PortfolioEquityChart from './PortfolioEquityChart'
 
 const pct = (x: number, d = 1) => `${(x * 100).toFixed(d)}%`
@@ -143,6 +144,12 @@ function MetricStat({ label, m, fmt, sub }: {
   )
 }
 
+function ownLabel(labels: Record<string, string> | undefined, code: string): string | undefined {
+  if (!labels || !Object.prototype.hasOwnProperty.call(labels, code)) return
+  const value = labels[code]
+  return typeof value === 'string' ? value.trim() : undefined
+}
+
 function DistBars({ title, m, labelMap }: {
   title: string
   m: MetricValue<Record<string, number>>
@@ -162,7 +169,7 @@ function DistBars({ title, m, labelMap }: {
     )
   }
   const sorted = Object.entries(m.value).filter(([, weight]) => weight > 0).sort((a, b) => b[1] - a[1])
-  const label = (key: string) => labelMap?.[key] ?? key
+  const label = (key: string) => ownLabel(labelMap, key) || key
   return (
     <div>
       <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--gr-text-secondary)', marginBottom: 8, display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -203,7 +210,8 @@ function signed(
   scale = 1,
 ) {
   // 先按最终展示单位与精度舍入，避免微小尾差显示 +0.0 / -0.00。
-  const roundedDisplayValue = Number((value * scale).toFixed(decimals))
+  if (!Number.isFinite(value * scale)) return '—'
+  const roundedDisplayValue = Number((value * scale).toFixed(decimals)) || 0
   return (roundedDisplayValue > 0 ? '+' : '') + format(roundedDisplayValue / scale)
 }
 
@@ -538,8 +546,8 @@ function findInstrumentFactsBlock(
   planId: string,
   expectedSnapshotId: string,
 ): InstrumentFactsBlock | null {
-  if (report?.snapshot_id !== expectedSnapshotId) return null
-  const section = report.sections?.find(
+  if (!Array.isArray(report?.sections) || report.snapshot_id !== expectedSnapshotId) return null
+  const section = report.sections.find(
     item => item.plan_id === planId && item.kind === 'instrument' && item.section_id === `${planId}:instrument`,
   )
   if (!section || section.content.status !== 'ready') return null
@@ -559,7 +567,7 @@ function InstrumentFactsDetail({
 }) {
   const metric = section.status === 'ready' ? section.value.instrument_facts : null
   let items: InstrumentFactRow[] = reportBlock?.items ?? []
-  if (!reportBlock && metric && metric.status !== 'unavailable') {
+  if (!items.length && metric && metric.status !== 'unavailable') {
     items = holdings.flatMap(holding => {
       const facts = metric.value[String(holding.instrument_id)]
       return facts ? [{ ...holding, facts }] : []
@@ -604,10 +612,8 @@ function InstrumentFactsDetail({
             </thead>
             <tbody>
               {items.map(row => {
-                const industryCode = row.facts.industry_code
-                const industryName = row.facts.industry_name
-                  || (industryCode ? industryLabels?.[industryCode] : null)
-                  || '未分类'
+                const code = row.facts.industry_code?.trim() || ''
+                const name = row.facts.industry_name?.trim() || ownLabel(industryLabels, code)
                 return (
                   <tr key={row.instrument_id} className="border-t border-[var(--gr-border-light)]">
                     <td className="py-2 pr-3">
@@ -615,8 +621,7 @@ function InstrumentFactsDetail({
                       <div>{row.name}</div>
                     </td>
                     <td className="py-2 pr-3">
-                      {industryName}
-                      {industryCode && industryCode !== 'unclassified' && <span className="ml-1 font-mono text-[10px]">{industryCode}</span>}
+                      <IndustryLabel code={code} name={name} />
                     </td>
                     <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.total_mv_yi} format={value => `${num(value, 2)} 亿`} /></div></td>
                     <td className="py-2 pr-3"><div className="flex justify-end"><MetricTableValue metric={row.facts.pb} format={value => num(value, 2)} /></div></td>
@@ -725,13 +730,18 @@ function PeriodComparisonDetail({ metric }: {
   )
 }
 
-function HoldingRiskDetail({ comparison }: { comparison: HoldingRiskComparisonBlock | null }) {
+function HoldingRiskDetail({ comparison, loading, isMock }: {
+  comparison: HoldingRiskComparisonBlock | null
+  loading: boolean
+  isMock: boolean
+}) {
   if (!comparison) {
     return (
       <div className="mt-4 border-t border-[var(--gr-border-light)] pt-4">
         <h4 className="text-xs font-semibold text-[var(--gr-text-secondary)]">仓位与模型风险贡献对照</h4>
         <p className="mt-2 text-xs text-[var(--gr-text-tertiary)]">
-          扩展明细暂不可用（报告未返回、读取失败或快照不一致）；其他核心风险指标不受影响。
+          {isMock ? '本地演示模式不提供仓位与模型风险贡献对照。'
+            : loading ? '正在读取扩展明细…' : '扩展明细暂不可用，其他核心风险指标不受影响。'}
         </p>
       </div>
     )
@@ -750,9 +760,9 @@ function HoldingRiskDetail({ comparison }: { comparison: HoldingRiskComparisonBl
           当前风险份额基于已准入的供应商单日风险模型截面计算，全区间校准尚未完成，仅供仓位与风险结构核对。
         </p>
       )}
-      {comparison.quantized_zero_count > 0 && (
+      {(comparison.quantized_zero_count ?? 0) > 0 && (
         <p className="mt-2 text-[11px] leading-5 text-[var(--gr-text-tertiary)]">
-          另有 {comparison.quantized_zero_count} 只极小正权重证券（合计原始份额 {comparison.quantized_zero_weight}）按模型 8 位精度量化为 0，未纳入对照。
+          另有 {comparison.quantized_zero_count} 只极小正权重证券（合计原始份额 {comparison.quantized_zero_weight ?? '0'}）按模型 8 位精度量化为 0，未纳入对照。
         </p>
       )}
       {stocks.status === 'unavailable' ? (
@@ -790,14 +800,19 @@ export default function DiagnosisReport({
   result,
   report,
   planId,
+  reportLoading = false,
   showPublicationAlert = true,
 }: {
   result: DiagnosisResult
   report?: ReportResponse
   planId?: string
+  reportLoading?: boolean
   showPublicationAlert?: boolean
 }) {
-  const plan = result.plans.find((item) => item.plan_id === planId) ?? result.plans[0]
+  const plan = planId === undefined ? result.plans[0] : result.plans.find(item => item.plan_id === planId)
+  if (!plan && planId !== undefined) {
+    return <Card>{planId === 'after' ? '缺少调整后方案，无法展示调整后报告。' : `缺少指定方案（${planId}）。`}</Card>
+  }
   if (!plan) return <Card>后端未返回可展示的诊断方案。</Card>
 
   const exposure = sectionValue(plan.section_a)
@@ -963,10 +978,14 @@ export default function DiagnosisReport({
             }}>
               <MetricStat label="年化波动率" m={volatility?.metric} fmt={pct} sub={volatility ? methodLabel(volatility.method, volatility.isFallback) : undefined} />
             </div>
-            <HoldingRiskDetail comparison={holdingRiskComparison} />
             <InstrumentBetaDetail metric={risk.instrument_betas} nameOf={nameOf} />
           </>
         ) : <div style={{ marginBottom: 12 }}><SectionPlaceholder section={plan.section_b} /></div>}
+        <HoldingRiskDetail
+          comparison={holdingRiskComparison}
+          loading={reportLoading}
+          isMock={diagnosisMock || Boolean(result.mock)}
+        />
         {history ? (
           <div style={{
             display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))',

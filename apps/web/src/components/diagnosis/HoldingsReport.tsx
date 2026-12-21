@@ -19,15 +19,21 @@ function formatPercent(value: number, decimals = 1): string {
   return `${(value * 100).toFixed(decimals)}%`
 }
 
-function formatSignedPercentagePoints(value: number, decimals = 1): string {
-  const rounded = Number((value * 100).toFixed(decimals))
-  const sign = rounded > 0 ? '+' : ''
-  return `${sign}${rounded.toFixed(decimals)} 个百分点`
+function roundedPoints(value: number, decimals: number) {
+  if (!Number.isFinite(value * 100)) return null
+  return Number((value * 100).toFixed(decimals)) || 0
 }
 
-function gapTone(value: number): string {
-  if (value > 1e-6) return 'text-amber-700 font-medium'
-  if (value < -1e-6) return 'text-emerald-700 font-medium'
+function formatSignedPercentagePoints(value: number, decimals = 1): string {
+  const rounded = roundedPoints(value, decimals)
+  if (rounded === null) return '—'
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(decimals)} 个百分点`
+}
+
+function gapTone(value: number, decimals = 1): string {
+  const rounded = roundedPoints(value, decimals) ?? 0
+  if (rounded > 0) return 'text-amber-700 font-medium'
+  if (rounded < 0) return 'text-emerald-700 font-medium'
   return 'text-[var(--gr-text-secondary)]'
 }
 
@@ -91,6 +97,11 @@ export function StockTable({ rows }: { rows: HoldingRiskStockRow[] }) {
   )
 }
 
+export function IndustryLabel({ code, name }: { code: string; name?: string }) {
+  if (!code || code === 'unclassified') return '未分类'
+  return name && name !== code ? `${name} ${code}` : code
+}
+
 export function IndustryTable({ rows }: { rows: HoldingRiskIndustryRow[] }) {
   if (rows.length === 0) {
     return <p className="rounded-md border border-dashed border-[var(--gr-border)] p-3 text-xs text-[var(--gr-text-secondary)]">暂无行业仓位与风险贡献数据。</p>
@@ -110,10 +121,7 @@ export function IndustryTable({ rows }: { rows: HoldingRiskIndustryRow[] }) {
           {rows.map(row => (
             <tr key={row.industry_code} className="border-t border-[var(--gr-border)]">
               <td className="p-2">
-                {row.industry_name}
-                <span className="ml-1.5 font-mono text-xs text-[var(--gr-text-secondary)]">
-                  {row.industry_code}
-                </span>
+                <IndustryLabel code={row.industry_code.trim()} name={row.industry_name.trim()} />
               </td>
               <td className="p-2 text-right tabular-nums">{formatPercent(row.capital_weight)}</td>
               <td className="p-2 text-right tabular-nums">{formatPercent(row.risk_share)}</td>
@@ -260,7 +268,7 @@ function HistoryReplaySummary({
               <div className="rounded-md border border-[var(--gr-border)] p-2.5">
                 <dt className="text-xs text-[var(--gr-text-secondary)]">同期收益差（组合 − 基准）</dt>
                 <dd
-                  className={`mt-1 text-lg font-semibold tabular-nums ${gapTone(comparison.value.return_difference)}`}
+                  className={`mt-1 text-lg font-semibold tabular-nums ${gapTone(comparison.value.return_difference, 2)}`}
                 >
                   {formatSignedPercentagePoints(comparison.value.return_difference, 2)}
                 </dd>
@@ -286,12 +294,14 @@ function HistoryReplaySummary({
 function PlanHoldingReportCard({
   plan,
   comparison,
+  reportLoading,
   quality,
   asOfDate,
   statsWindow,
 }: {
   plan: PlanResult
   comparison: HoldingRiskComparisonBlock | null
+  reportLoading: boolean
   quality?: PlanDataQuality
   asOfDate: string
   statsWindow: { start: string; end: string } | null
@@ -363,12 +373,17 @@ function PlanHoldingReportCard({
                 </p>
               )}
             </div>
+          ) : hasStocks ? (
+            <p className="text-sm">
+              暂无逐股仓位与风险贡献数据。
+              {stockMetric.status === 'degraded' && `降级说明（${stockMetric.reason_code}）：${stockMetric.reason}`}
+            </p>
           ) : (
             <div
               role="status"
               className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-300"
             >
-              <p className="font-medium">仓位与风险贡献对照暂不可用</p>
+              <p className="font-medium">逐股仓位与风险贡献对照暂不可用</p>
               <p className="mt-1 text-xs">
                 {stockMetric && stockMetric.status === 'unavailable'
                   ? `${stockMetric.reason}（${stockMetric.reason_code}）`
@@ -391,10 +406,10 @@ function PlanHoldingReportCard({
                 未校准提示（calibrated=false）：当前风险份额基于已准入的供应商单日风险模型截面计算，全区间校准尚未完成，仅供仓位与风险结构核对。
               </p>
             )}
-            {comparison.quantized_zero_count > 0 && (
+            {(comparison.quantized_zero_count ?? 0) > 0 && (
               <p className="rounded-md border border-[var(--gr-border)] p-2.5">
                 8 位量化归零披露：另有 {comparison.quantized_zero_count} 只极小正权重证券（合计原始份额{' '}
-                {comparison.quantized_zero_weight}）按模型 8 位精度量化为 0，未纳入对照且不虚构风险份额。
+                {comparison.quantized_zero_weight ?? '0'}）按模型 8 位精度量化为 0，未纳入对照且不虚构风险份额。
               </p>
             )}
             {plan.input.unresolved_weight > 0 && (
@@ -408,7 +423,7 @@ function PlanHoldingReportCard({
           {hasStocks && (
             <details className="rounded-lg border border-[var(--gr-border)] p-3.5" open={stockRows.length <= 10}>
               <summary className="cursor-pointer text-sm font-medium">
-                展开查看全部逐股与行业仓位风险明细（共 {stockRows.length} 只有效股票）
+                展开查看全部逐股仓位风险明细（共 {stockRows.length} 只有效股票）
               </summary>
               <div className="mt-4 space-y-5">
                 <div>
@@ -417,35 +432,36 @@ function PlanHoldingReportCard({
                   </h4>
                   <StockTable rows={stockRows} />
                 </div>
-
-                <div>
-                  <h4 className="mb-2 text-xs font-medium text-[var(--gr-text-secondary)]">
-                    行业仓位与风险贡献对照（行业内先分别加总资金权重与风险贡献份额再作差；差值为负表示该行业风险贡献低于资金权重）
-                  </h4>
-                  {industryMetric && industryMetric.status !== 'unavailable' ? (
-                    <>
-                      <IndustryTable rows={industryMetric.value} />
-                      {industryMetric.status === 'degraded' && (
-                        <p className="mt-2 text-xs text-amber-400">
-                          行业对照降级（{industryMetric.reason_code}）：{industryMetric.reason}
-                        </p>
-                      )}
-                    </>
-                  ) : (
-                    <p className="rounded-md border border-[var(--gr-border)] p-3 text-xs text-[var(--gr-text-secondary)]">
-                      行业对照不可用：
-                      {industryMetric && industryMetric.status === 'unavailable'
-                        ? `${industryMetric.reason}（${industryMetric.reason_code}）`
-                        : '缺少行业分类数据。'}
-                    </p>
-                  )}
-                </div>
               </div>
             </details>
           )}
+          <div>
+            <h4 className="mb-2 text-xs font-medium text-[var(--gr-text-secondary)]">
+              行业仓位与风险贡献对照（行业内先分别加总资金权重与风险贡献份额再作差；差值为负表示该行业风险贡献低于资金权重）
+            </h4>
+            {industryMetric && industryMetric.status !== 'unavailable' ? (
+              <>
+                <IndustryTable rows={industryMetric.value} />
+                {industryMetric.status === 'degraded' && (
+                  <p className="mt-2 text-xs text-amber-400">
+                    行业对照降级（{industryMetric.reason_code}）：{industryMetric.reason}
+                  </p>
+                )}
+              </>
+            ) : (
+              <p className="rounded-md border border-[var(--gr-border)] p-3 text-xs text-[var(--gr-text-secondary)]">
+                行业对照不可用：
+                {industryMetric && industryMetric.status === 'unavailable'
+                  ? `${industryMetric.reason}（${industryMetric.reason_code}）`
+                  : '缺少行业分类数据。'}
+              </p>
+            )}
+          </div>
         </div>
       ) : (
-        <p className="mt-3 text-sm text-[var(--gr-text-secondary)]">正在读取结构化报告明细…</p>
+        <p className="mt-3 text-sm text-[var(--gr-text-secondary)]">
+          {reportLoading ? '正在读取结构化报告明细…' : '仓位与风险贡献对照暂不可用。'}
+        </p>
       )}
 
       {/* 历史回放、回撤路径与基准对照 */}
@@ -545,15 +561,18 @@ function PlanHoldingReportCard({
 export function HoldingsReport({
   result,
   report,
+  reportLoading = false,
   dataQuality,
 }: {
   result: DiagnosisResult
   report?: ReportResponse
+  reportLoading?: boolean
   dataQuality?: DataQualityReport
 }) {
   const qualityPlans = dataQuality?.plans ?? result.data_quality.plans
   const qualityByPlan = new Map(qualityPlans.map(item => [item.plan_id, item]))
-  const disclosures = report?.disclosures ?? result.disclosures
+  const matchedReport = report?.snapshot_id === result.snapshot_id ? report : undefined
+  const disclosures = matchedReport?.disclosures ?? result.disclosures
 
   return (
     <div className="space-y-5">
@@ -561,7 +580,8 @@ export function HoldingsReport({
         <PlanHoldingReportCard
           key={plan.plan_id}
           plan={plan}
-          comparison={findComparisonBlock(report, plan.plan_id, result.snapshot_id)}
+          reportLoading={reportLoading}
+          comparison={findComparisonBlock(matchedReport, plan.plan_id, result.snapshot_id)}
           quality={qualityByPlan.get(plan.plan_id)}
           asOfDate={result.as_of_date}
           statsWindow={result.options.stats_window}

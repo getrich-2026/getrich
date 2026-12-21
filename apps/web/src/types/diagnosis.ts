@@ -590,15 +590,15 @@ export interface HoldingRiskIndustryRow {
 
 export interface HoldingRiskComparisonBlock {
   type: 'holding_risk_comparison'
-  headline: string | null
+  headline?: string | null
   stocks: MetricValue<HoldingRiskStockRow[]>
   industries: MetricValue<HoldingRiskIndustryRow[]>
-  quantized_zero_count: number
-  quantized_zero_weight: string
-  model_id: string | null
-  model_date: string | null
-  model_run_id: string | null
-  calibrated: boolean | null
+  quantized_zero_count?: number
+  quantized_zero_weight?: string
+  model_id?: string | null
+  model_date?: string | null
+  model_run_id?: string | null
+  calibrated?: boolean | null
 }
 
 export interface InstrumentFactRow {
@@ -717,8 +717,8 @@ export function findComparisonBlock(
   planId: string,
   expectedSnapshotId: string,
 ): HoldingRiskComparisonBlock | null {
-  if (report?.snapshot_id !== expectedSnapshotId) return null
-  const section = report.sections?.find(
+  if (!Array.isArray(report?.sections) || report.snapshot_id !== expectedSnapshotId) return null
+  const section = report.sections.find(
     item => item.plan_id === planId && item.kind === 'risk' && item.section_id === `${planId}:risk`,
   )
   if (!section || section.content.status !== 'ready') return null
