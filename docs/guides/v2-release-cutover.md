@@ -207,9 +207,9 @@ SQL
 
 ### 6.2 复用 `/srv/getrich/ops/run-backup.py` 的扩展流程与约束
 
-在现有 `/srv/getrich/ops/run-backup.py` 原有「一致性 `pg_dump -Fc` → `pg_restore --list` 校验 → `.sha256` 收据落盘 → 本地滚动保留」流程完成后，按以下约束衔接 `coscli` 上传：
+在现有 `/srv/getrich/ops/run-backup.py` 原有「一致性 `pg_dump -Fc` → `pg_restore --list` 校验 → `.accepted.json` 收据（含 SHA-256 与迁移清单）落盘 → 本地滚动保留」流程完成后，按以下约束衔接 `coscli` 上传：
 
-1. **隔离失败边界（本地备份不可破坏）**：本地 `.dump` 与 `.sha256` 收据先落盘验收；COS 加密、上传或远端核验任一环节失败时，**严禁删除、修改或覆盖本地已验收的有效备份**。
+1. **隔离失败边界（本地备份不可破坏）**：本地 `.dump` 与 `.accepted.json` 收据（含 `sha256`）先落盘验收；COS 加密、上传或远端核验任一环节失败时，**严禁删除、修改或覆盖本地已验收的有效备份**。
 2. **客户端流式加密与双 SHA-256 清单**：
    - 在 `/srv/getrich/state/backups/` 同分区的隐藏临时目录（权限 `0700`，避免打爆小容量 `/tmp`）中调用系统 `openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:GR_BACKUP_ENC_PASS` 流式加密生成 `<name>.dump.enc`（口令仅经子进程环境变量传递，不进入命令行参数与日志）；
    - 流式计算明文与密文双 SHA-256，生成 `<name>.manifest.json`（记录原始文件名、原始大小、`raw_sha256`、加密参数、`uploaded_sha256`、时间戳与存储类型）；上传完成或异常退出时统一清理临时密文目录。

@@ -31,8 +31,8 @@
 | 事项 | 核心动作与门禁 | 参考 |
 |---|---|---|
 | **HTTPS 与 `APP_ENV=prod` 切流（T18）** | 配置 TLS 自动续期证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切 `APP_ENV=prod`、推进公安备案与 T5 商用/隐私合规留痕；确认前端续期稳态后收紧 `JWT_EXPIRE_MINUTES` 至 30～60 分钟 | [backlog.md §1](../../docs/plans/backlog.md#1-线上运行期持续关注项srvgetrich) |
-| **异地自动加密备份（COSCLI）** | 腾讯云同地域多 AZ 私有桶 + 无 `DeleteObject` CAM 子账号 + 扩展仓外 `/srv/getrich/ops/run-backup.py` 接入官方 `coscli` 加密上传、校验与飞书告警；**完成真实上传、解密与 TimescaleDB L3 还原验收前不标完成** | [V2 指南 §6](../../docs/guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli) |
-| **混合监控告警与运营日报** | 阶段 1：腾讯云 CVM 基础监控 + 飞书运维告警群双机器人 + P0 微信/短信；阶段 2：仓外 `run-health.py` 去重/恢复通知与外部心跳（Dead Man's Switch）；阶段 3：外测启动后基于 `gr-telemetry` 推送飞书产品运营日报 | [V2 指南 §7](../../docs/guides/v2-release-cutover.md#7-监控告警分级与产品运营日报基线运维与运营规划) |
+| **异地自动加密备份（COSCLI）** | 待生产运维实施与真实上传/解密/L3 还原验收（此前持续人工拉回副本） | [V2 指南 §6](../../docs/guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli) |
+| **混合监控告警与运营日报** | 方案已定案，待按阶段 1～3 实配腾讯云监控、飞书告警/心跳与 `gr-telemetry` 日报并完成演练 | [V2 指南 §7](../../docs/guides/v2-release-cutover.md#7-监控告警分级与产品运营日报基线运维与运营规划) |
 
 ### 2. 下一批产品与研发（按优先级）
 

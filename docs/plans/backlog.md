@@ -2,7 +2,7 @@
 
 面向安排工作的项目维护者。本文只保留未关闭、可落实的实现缺口与待定口径，不是已批准的实施计划，不授权变更 API、schema、依赖或工作库。
 
-基线核对：**2026-12-15**（云端 `/srv/getrich` 已完成 V1→V2.0 升级切流与全链路验收并封版 `v2.0.0`：66 条迁移、`diag-publication-v4` + 全市场回放封存 `pa12-universe-v2`、L3 灾备还原验证；已完成项均从本表移除）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md) 与 [V2 发布切换指南](../guides/v2-release-cutover.md)。
+基线核对：**2026-12-22**（云端 `/srv/getrich` 已运行 70 条迁移、`diag-publication-v4` + `pa12-universe-v2`、游客内测前后端及 `v2+sws_2021` `calibrated=true` 日更就绪；已完成项已移出或归档）。当前运行状态见 [NOTES](../../.agents/brain/NOTES.md)，实现取舍见 [决策记录](../../.agents/brain/DECISIONS.md)，运维操作见 [V1 发布切换指南](../guides/v1-release-cutover.md) 与 [V2 发布切换指南](../guides/v2-release-cutover.md)。
 
 ---
 
@@ -13,9 +13,9 @@ V2.0 后端（`v2.0.0`）、晨间 T+1 日更调度（`09:00/12:30/14:15`，`dia
 | 待跟进项 | 完成条件与验收门禁 |
 | --- | --- |
 | **接入续期后收紧 JWT 有效期** | 前端已接通 `/v1/auth/refresh`，待联调验证令牌轮换与续期失败处理后，再将生产环境 `JWT_EXPIRE_MINUTES` 调整为 30～60 分钟。代码默认值仍为 `1440`。停用账号的实时校验按[发布指南](../guides/v2-release-cutover.md)验收。 |
-| **异地自动备份接入（腾讯云官方 COSCLI，生产运维配置）** | 米筐授权已确认到期自动续期；方案已明确为**生产运维配置任务**（仓库内不自研 COS API、不引入腾讯云 SDK）：在腾讯云侧完成开桶（同地域多 AZ、版本控制、生命周期、无 `DeleteObject` 最小权限 CAM 子账号），并在生产云服务器仓外 `/srv/getrich/ops/run-backup.py` 原有本地 `pg_dump` 验收流程后扩展 `coscli` 上传（含客户端加密、双 SHA-256 校验、远端结果检查、幂等跳过与失败补传、飞书失败告警，且上传失败不破坏本地有效备份，详见 [V2 发布切换指南 §6](../guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli)）。**验收门禁**：完成真实上传、远端核验、下载解密与一次 TimescaleDB L3 还原验证后方可关闭；此前持续定期人工拉回独立副本。 |
-| **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前联调期为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP `:8080`；境内域名 ICP 备案完成后，按 `api.<domain>` 签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
-| **混合监控告警与外测运营日报接入（运维/运营配置）** | 已定案混合方案（详见 [V2 发布切换指南 §7](../guides/v2-release-cutover.md#7-监控告警分级与产品运营日报基线运维与运营规划)）：分三阶段推进——① 现在：启用腾讯云 CVM 免费基础监控、Ping 不可达事件告警、建飞书运维群（腾讯云配自定义关键词机器人，GetRich 脚本配签名校验机器人）与 P0 微信/短信通道；② 外测前：在云端仓外补齐 `run-health.py` 状态指纹去重/恢复通知、独立免费外部心跳（Dead Man's Switch）、`run-backup.py` 磁盘绝对余量预检与飞书告警；③ 外测启动后：基于 `gr-telemetry` + `gr_tools.notify` 接入飞书产品运营群日报（复用 T10 口径，不另写 SQL、不含用户敏感明细）。**验收门禁**：完成对应阶段的真实触发、去重/恢复与心跳超时演练后方可关闭。 |
+| **异地自动备份接入（COSCLI）** | **状态**：生产运维待实施（方案详见 [V2 发布切换指南 §6](../guides/v2-release-cutover.md#6-异地自动加密备份运维接入方案腾讯云官方-coscli)）。**验收门禁**：完成真实加密上传、远端核验、下载解密与一次 TimescaleDB L3 还原验证后关闭；此前持续定期人工拉回独立副本。 |
+| **域名备案后切换正式 `APP_ENV=prod` 与 HTTPS** | 当前为 `APP_ENV=staging` + `STRICT_MODE=true` + HTTP；境内域名 ICP 备案完成后签发自动续期 TLS 证书、收紧 `WEB_CORS_ORIGINS` 为正式 HTTPS 域名、切换 `APP_ENV=prod` 并按需屏蔽公网 `/docs` 与 `/openapi.json`。 |
+| **混合监控告警与外测运营日报** | **状态**：方案已定案，分三阶段待实配（详见 [V2 发布切换指南 §7](../guides/v2-release-cutover.md#7-监控告警分级与产品运营日报基线运维与运营规划)）。**验收门禁**：完成各阶段真实告警触发、去重/恢复、外部心跳超时与运营日报核对演练后关闭。 |
 
 ---
 
