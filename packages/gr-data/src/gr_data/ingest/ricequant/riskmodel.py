@@ -613,7 +613,7 @@ def _run_metadata(
         _hash_order(order, sorted_set=True),
         "annual_252",
         units,
-        False,
+        bool(options.calibrated),
         observed_at,
         f"ricequant-risk-{options.contract_version}",
         None,  # 供应商未公开模型估计参数，不把采集配置冒充估计参数。

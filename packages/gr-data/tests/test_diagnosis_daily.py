@@ -1074,3 +1074,191 @@ def test_sync_annual_roe_empty_observations_clears_arrived_and_skips_reinsert():
     assert executed[0][0].startswith("DELETE FROM ops.annual_roe_empty_observation")
     assert executed[0][1] == ("tushare", [1, 2])
     assert len(executed[1][1]) == 1 and executed[1][1][0][1] == 3
+
+
+def test_calibrated_risk_options_variant_isolation_and_guard():
+    from gr_data.common.ricequant_specs import RqConfigurationError
+    from gr_data.config.ricequant_risk import (
+        CALIBRATED_V2_SWS2021_EVIDENCE,
+        CALIBRATED_V2_SWS2021_SOURCE_UNITS,
+        TUSHARE_UNIVERSE_POLICY,
+        RiskOptions,
+        parse_risk_options,
+    )
+
+    base_cfg = {
+        "selected": True,
+        "permission_confirmed": True,
+        "model": "v2",
+        "industry_mapping": "sws_2021",
+        "start_date": "2026-10-16",
+        "end_date": "2026-10-16",
+        "universe_policy": TUSHARE_UNIVERSE_POLICY,
+        "purpose": "production",
+        "source_units": dict(CALIBRATED_V2_SWS2021_SOURCE_UNITS),
+        "units_evidence": CALIBRATED_V2_SWS2021_EVIDENCE,
+    }
+    uncal = parse_risk_options(base_cfg)
+    cal = parse_risk_options({**base_cfg, "calibrated": True})
+
+    assert uncal.calibrated is False
+    assert "calibrated" not in uncal.identity
+    assert cal.calibrated is True
+    assert cal.identity["calibrated"] is True
+    assert cal.variant_id != uncal.variant_id
+
+    # 与旧版直接构造（不传 calibrated）保持逐字节同 variant_id
+    legacy = RiskOptions(
+        model="v2",
+        industry_mapping="sws_2021",
+        start_date=date(2026, 10, 16),
+        end_date=date(2026, 10, 16),
+        order_book_ids=(),
+        source_units=dict(CALIBRATED_V2_SWS2021_SOURCE_UNITS),
+        units_evidence=CALIBRATED_V2_SWS2021_EVIDENCE,
+        universe_policy=TUSHARE_UNIVERSE_POLICY,
+        purpose="production",
+    )
+    assert legacy.variant_id == uncal.variant_id
+
+    # 非 v2 / 非 sws_2021 / 非 production / 非标准单位 / 非布尔均拒绝 calibrated=True
+    for bad in (
+        {**base_cfg, "calibrated": "true"},
+        {**base_cfg, "calibrated": True, "purpose": "validation"},
+        {**base_cfg, "calibrated": True, "model": "v1"},
+        {**base_cfg, "calibrated": True, "industry_mapping": "citics_2019"},
+        {
+            **base_cfg,
+            "calibrated": True,
+            "source_units": {**CALIBRATED_V2_SWS2021_SOURCE_UNITS, "covariance": "pct2_annual"},
+        },
+    ):
+        with pytest.raises(RqConfigurationError):
+            parse_risk_options(bad)
+
+
+def test_diagnosis_daily_risk_options_enables_calibrated_only_for_v2_sws2021(monkeypatch):
+    from typing import Any, cast
+
+    from gr_data import diagnosis_daily as daily
+    from gr_data.config.ricequant_risk import (
+        CALIBRATED_V2_SWS2021_EVIDENCE,
+        CALIBRATED_V2_SWS2021_SOURCE_UNITS,
+        TUSHARE_UNIVERSE_POLICY,
+    )
+
+    pub = {"available_options": {"publication_scope": {"run_id": "run-1"}}}
+    base_units = {
+        "purpose": "production",
+        "model": "v2",
+        "industry_mapping": "sws_2021",
+        "universe_policy": TUSHARE_UNIVERSE_POLICY,
+        "source_units": dict(CALIBRATED_V2_SWS2021_SOURCE_UNITS),
+        "units_evidence": "legacy-evidence",
+        "universe_evidence": {"symbol_rules_version": "cn_stock_code_intervals_v4"},
+    }
+
+    monkeypatch.setattr(daily, "_row", lambda _conn, _sql, _params: {"units": base_units})
+    opts_cal = daily.risk_options(cast("Any", object()), date(2026, 12, 22), pub)
+    assert opts_cal.calibrated is True
+    assert opts_cal.units_evidence == CALIBRATED_V2_SWS2021_EVIDENCE
+
+    non_sws = {**base_units, "industry_mapping": "citics_2019"}
+    monkeypatch.setattr(daily, "_row", lambda _conn, _sql, _params: {"units": non_sws})
+    opts_uncal = daily.risk_options(cast("Any", object()), date(2026, 12, 22), pub)
+    assert opts_uncal.calibrated is False
+    assert opts_uncal.units_evidence == "legacy-evidence"
+
+
+def test_ricequant_run_metadata_persists_options_calibrated_flag(monkeypatch):
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+    from typing import Any, cast
+
+    from gr_data.config.ricequant_risk import (
+        CALIBRATED_V2_SWS2021_EVIDENCE,
+        CALIBRATED_V2_SWS2021_SOURCE_UNITS,
+        TUSHARE_UNIVERSE_POLICY,
+        RiskOptions,
+    )
+    from gr_data.ingest.ricequant import riskmodel
+
+    inserted_payloads: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(riskmodel, "upsert_rows", lambda *_a, **_kw: 0)
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self._last_row: tuple[Any, ...] | None = None
+
+        def execute(self, sql_text: str, params: tuple[Any, ...]) -> None:
+            if sql_text.startswith("INSERT INTO factor.model_run"):
+                inserted_payloads.append(params)
+                self._last_row = (*params[:8], params[8].obj, *params[9:])
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            return self._last_row
+
+    class FakeConn:
+        @contextmanager
+        def cursor(self):
+            yield FakeCursor()
+
+    opts = RiskOptions(
+        model="v2",
+        industry_mapping="sws_2021",
+        start_date=date(2026, 12, 22),
+        end_date=date(2026, 12, 22),
+        order_book_ids=(),
+        source_units=dict(CALIBRATED_V2_SWS2021_SOURCE_UNITS),
+        units_evidence=CALIBRATED_V2_SWS2021_EVIDENCE,
+        universe_policy=TUSHARE_UNIVERSE_POLICY,
+        purpose="production",
+        calibrated=True,
+    )
+    manifest = {
+        "day": "2026-12-22",
+        "observation_id": "obs-cal-1",
+        "purpose": "production",
+        "universe_hash": "u",
+        "coverage_hash": "c",
+        "coverage_counts": {"candidate": 1, "complete": 1, "included": 1},
+        "files": {},
+        "universe": {
+            "metadata_hash": "m",
+            "reference": {
+                "snapshot_hash": "s",
+                "sdk_version": "3.8.3",
+                "boundary_rule": "r",
+                "alias_selection_rule": "a",
+            },
+        },
+    }
+    riskmodel._run_metadata(
+        cast("Any", FakeConn()),
+        opts,
+        manifest,
+        ["comovement"],
+        datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc),
+    )
+    opts_uncal = RiskOptions(
+        model="v2",
+        industry_mapping="sws_2021",
+        start_date=date(2026, 12, 22),
+        end_date=date(2026, 12, 22),
+        order_book_ids=(),
+        source_units=dict(CALIBRATED_V2_SWS2021_SOURCE_UNITS),
+        units_evidence="legacy",
+        universe_policy=TUSHARE_UNIVERSE_POLICY,
+        purpose="production",
+        calibrated=False,
+    )
+    riskmodel._run_metadata(
+        cast("Any", FakeConn()),
+        opts_uncal,
+        manifest,
+        ["comovement"],
+        datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc),
+    )
+    assert len(inserted_payloads) == 2
+    assert inserted_payloads[0][9] is True
+    assert inserted_payloads[1][9] is False

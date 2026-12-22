@@ -28,6 +28,7 @@
 | 米筐源单位核查者 | [120 日单位探针](history/2026-10-22-rq-risk-units-probe.md) | 源单位实证依据、判定方法与固定样本名单；保留证据原文 |
 | 米筐验证追溯者 | [米筐验证记录](history/2026-10-23-rq-risk-validation.md) | 验证 variant、源单位依据、production 首 20 日验收与容量估算；units_evidence 引用的锚点在此 |
 | 米筐数值修复验收者 | [REAL 修复验收](history/2026-10-24-rq-real-recovery.md) | 历史全量等价依据、旧 run 禁止发布、新观察替代与版本追溯 |
+| 米筐全区间校准追溯者 | [米筐 v2 P6 全区间校准验收](history/2026-12-22-rq-v2-p6-calibration.md) | 2026-12-22 供应商书面口径确认、15 年 3,803 日全区间 P6 复算验收与 `calibrated=true` 准入边界 |
 
 产品、商业与会议材料（商业计划书、内部判断备忘、会议记录、团队任务与支出）维护在团队飞书，不放公开仓库，原因见 [D-019](../.agents/brain/DECISIONS.md#d-019)。
 

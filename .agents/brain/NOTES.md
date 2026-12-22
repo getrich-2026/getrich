@@ -70,7 +70,7 @@
 | --- | --- | --- | --- |
 | **1** | **策略 / 选股模块后端收口（T14）** | 补 `admin_import.py` 缺失的 `import_jobs` / `import_job_errors` DDL；拆分 `POST /v1/signals/{code}/execute` 个人跟单与公共 `strategy_trades` 权限边界并统一枚举；`gr-picks` 接 `meta.symbol_map` 回填历史代码别名（[backlog.md §3.2](../../docs/plans/backlog.md#32-策略信号与选股模块gr-api--gr-picks)） | 准备重新对外开放策略/选股入口前必做 |
 | **2** | **回测引擎真库适配与撮合修复（T15）** | `PgBarLoader` 补齐 `trading_status`/公司行为/`oi`；修复 `api.py` 先撮合后处理公司行为、`_load_corp_actions()` 吞异常、`execution.py` 允许涨停价买入；补齐 Black-Litterman 量纲回归（[backlog.md §3.1](../../docs/plans/backlog.md#31-回测引擎与作业接口gr-backtest--gr-api)） | 作为内部研究底座或对外提供回测前必做 |
-| **3** | **诊断二期深度能力（T19 / C1-C2 / T12）** | 米筐 P6 `calibrated=true`、基准行业主动偏离（日权重口径）、调仓意图核对（`intent_effect_gap`）、用户记忆与大模型解读 | 前三项受外部商务/产品口径阻塞，等外测反馈明确后再排 |
+| **3** | **诊断二期深度能力（T19 / C1-C2 / T12）** | 米筐 P6 `calibrated=true`（`v2 + sws_2021` 已于 2026-12-22 完成书面确认、15 年全区间 3,803 日复算验收及 `gr-data` 受控开关落地，待发版至 `etl` 生效）、基准行业主动偏离（日权重口径）、调仓意图核对（`intent_effect_gap`）、用户记忆与大模型解读 | 基准行业偏离与调仓意图核对受外部商务/产品口径阻塞，等外测反馈明确后再排 |
 
 ---
 

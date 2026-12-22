@@ -30,7 +30,11 @@ from gr_data.common import contracts
 from gr_data.common.contracts import TableContract
 from gr_data.common.ownership import OwnershipManager
 from gr_data.common.paths import RawPaths
-from gr_data.config.ricequant_risk import RiskOptions
+from gr_data.config.ricequant_risk import (
+    CALIBRATED_V2_SWS2021_EVIDENCE,
+    CALIBRATED_V2_SWS2021_SOURCE_UNITS,
+    RiskOptions,
+)
 from gr_data.db import DictConnection
 from gr_data.db.postgres.risk_receipts import get_importer_version
 from gr_data.db.postgres.sync import PgConfig, connect
@@ -149,7 +153,7 @@ def latest_publication(conn: psycopg.Connection) -> dict:
 
 
 def risk_options(conn: psycopg.Connection, day: date, publication: dict) -> RiskOptions:
-    """沿用已验收 v2 源单位与换码规则，不从样例猜测。"""
+    """沿用已验收 v2 源单位与换码规则，符合已核准 P6 校准口径时开启 calibrated=True。"""
     scope = publication["available_options"]["publication_scope"]
     row = _row(conn, "SELECT units FROM factor.model_run WHERE run_id=%s", (scope["run_id"],))
     units = row["units"]
@@ -159,6 +163,10 @@ def risk_options(conn: psycopg.Connection, day: date, publication: dict) -> Risk
         or units["universe_policy"] != "listed_cn_a_v2"
     ):
         raise ValueError("Daily update requires accepted production v2 source conventions")
+    is_calibrated = (
+        units["industry_mapping"] == "sws_2021"
+        and units["source_units"] == CALIBRATED_V2_SWS2021_SOURCE_UNITS
+    )
     return RiskOptions(
         model="v2",
         industry_mapping=units["industry_mapping"],
@@ -166,10 +174,13 @@ def risk_options(conn: psycopg.Connection, day: date, publication: dict) -> Risk
         end_date=day,
         order_book_ids=(),
         source_units=units["source_units"],
-        units_evidence=units["units_evidence"],
+        units_evidence=(
+            CALIBRATED_V2_SWS2021_EVIDENCE if is_calibrated else units["units_evidence"]
+        ),
         universe_policy=units["universe_policy"],
         purpose="production",
         production_symbol_rules_version=units["universe_evidence"]["symbol_rules_version"],
+        calibrated=is_calibrated,
     )
 
 
@@ -1061,7 +1072,7 @@ async def _apply(
     proof = {
         "kind": "two-phase-daily-v1",
         "artifact_hash": data["artifact_hash"],
-        "calibrated": False,
+        "calibrated": bool(options.calibrated),
         "rc_definition": "volatility contribution; sum(RC)=sqrt(annual_variance)",
         "l4_orth_verified": True,
         "l4_min_corr_eigenvalue": quality.get("l4_min_corr_eigenvalue"),
@@ -1095,7 +1106,7 @@ async def _apply(
         "security_ids": ids,
         "security_hash": security_universe_hash(ids),
         "universe_admission_id": str(admission),
-        "calibrated": False,
+        "calibrated": bool(options.calibrated),
     }
 
     async def seal(conn: DictConnection) -> None:

@@ -13,6 +13,19 @@ from gr_data.common.ricequant_specs import RqConfigurationError, semantic_hash
 MAPPING_VERSION = "alias_v1"
 DYNAMIC_UNIVERSE_POLICY = "listed_cn_a_v1"
 TUSHARE_UNIVERSE_POLICY = "listed_cn_a_v2"
+CALIBRATED_V2_SWS2021_SOURCE_UNITS: dict[str, str] = {
+    "factor_return": "dec_daily",
+    "specific_return": "dec_daily",
+    "covariance": "dec2_annual",
+    "specific_risk": "dec_annual",
+}
+CALIBRATED_V2_SWS2021_EVIDENCE = (
+    "docs/history/2026-12-22-rq-v2-p6-calibration.md；"
+    "2026-12-22 米筐书面确认 v2+sws_2021 输出单位、T-1 暴露时点、"
+    "后复权 get_price_change_rate（2025-09-25 前后复权收盘价先保留 4 位小数，"
+    "2025-09-26 起完整精度）、停牌特异收益置 0 及中债 3M 国债复利日化无风险利率；"
+    "全区间 2011-04-28~2026-12-21（3,803 个交易日）协方差正定/量纲/特异风险与 P6 收益分解复算通过。"
+)
 
 
 @dataclass(frozen=True)
@@ -33,6 +46,7 @@ class RiskOptions:
     historical_probe: bool = False
     approved_history_raw: bool = False
     production_symbol_rules_version: str | None = None
+    calibrated: bool = False
 
     @property
     def mapping_version(self) -> str:
@@ -103,6 +117,8 @@ class RiskOptions:
             identity["historical_probe"] = "pre2024_v1"
         if self.approved_history_raw:
             identity["approved_history_raw"] = "pre2024_v3"
+        if self.calibrated:
+            identity["calibrated"] = True
         return identity
 
 
@@ -151,6 +167,7 @@ def parse_risk_options(
         "universe_policy",
         "purpose",
         "symbol_rules_version",
+        "calibrated",
     }
     if not isinstance(data, dict) or set(data) - keys:
         raise RqConfigurationError("risk_model 配置字段错误")
@@ -236,6 +253,21 @@ def parse_risk_options(
     batch = data.get("batch_size", 200)
     if type(batch) is not int or not 1 <= batch <= 1000:
         raise RqConfigurationError("risk_model batch_size 必须在 1–1000 内")
+    calibrated = data.get("calibrated", False)
+    if type(calibrated) is not bool:
+        raise RqConfigurationError("risk_model calibrated 必须为布尔值")
+    if calibrated and (
+        purpose != "production"
+        or data["model"] != "v2"
+        or data["industry_mapping"] != "sws_2021"
+        or historical_probe
+        or approved_history_raw
+        or units != CALIBRATED_V2_SWS2021_SOURCE_UNITS
+    ):
+        raise RqConfigurationError(
+            "risk_model calibrated=true 仅允许已通过全区间 P6 验收的 "
+            "production v2+sws_2021 标准单位口径"
+        )
     assert isinstance(codes, list)
     return RiskOptions(
         data["model"],
@@ -251,4 +283,5 @@ def parse_risk_options(
         historical_probe=historical_probe,
         approved_history_raw=approved_history_raw,
         production_symbol_rules_version=production_rules,
+        calibrated=calibrated,
     )
